@@ -1,0 +1,9 @@
+*.db
+*.db-*
+*.db.*
+book_buddy.lock
+books/
+.venv/
+__pycache__/
+.pytest_cache/
+node_modules/

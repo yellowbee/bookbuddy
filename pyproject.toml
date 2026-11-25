@@ -1,0 +1,25 @@
+[project]
+name = "bookbuddy"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "httpx>=0.28",
+    "ollama>=0.6.3",
+    "pymorphy3>=2.0.6",
+    "pypdf>=7.1.1",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+notify = [
+    "win11toast>=0.36.3",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
