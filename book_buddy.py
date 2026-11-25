@@ -9,6 +9,9 @@
 
 Run:  uv run book_buddy.py            # chat
       uv run book_buddy.py nightly    # condense memory + finish studying (for Task Scheduler)
+
+The web server imports this file as a module. Whatever the engine has to say to the user goes
+through `ui` (see Output): the terminal prints it, the server replaces `ui` with its own.
 """
 import datetime as dt
 import json
@@ -33,7 +36,7 @@ OPTIONS = {"num_ctx": 16384}        # room for tools + notes + passages + histor
 NAME = "Page"
 USER_COLOR = "\x1b[96m"             # color of the text you type (bright cyan); "" for no color
 HERE = Path(__file__).parent
-DB_PATH = HERE / "book_buddy.db"
+DB_PATH = Path(os.environ.get("BOOK_BUDDY_DB") or HERE / "book_buddy.db").absolute()   # tests use their own
 BOOKS_DIR = HERE / "books"          # bare file names are looked up here too
 CHECK_EVERY_SEC = 10 * 60           # how often the background loop wakes up
 ACTIVE_MINUTES = 30                 # you count as "in a discussion" if you wrote this recently
@@ -45,6 +48,9 @@ CHECK_IN_DEFAULTS = {               # proactive check-ins; change them by talkin
     "quiet_until": "08:00",
     "paused_until": "",             # YYYY-MM-DD; no check-ins before this date
 }
+OLLAMA_URL = os.environ.get("OLLAMA_HOST", "127.0.0.1:11434").replace("0.0.0.0", "127.0.0.1")
+if not OLLAMA_URL.startswith("http"):
+    OLLAMA_URL = "http://" + OLLAMA_URL
 PASSAGE_WORDS = 180                 # merge short paragraphs until a passage has this many words
 SECTION_WORDS = 2500                # the buddy studies the book in sections of about this size
 HISTORY_LIMIT = 30                  # recent messages sent to the model
@@ -84,6 +90,109 @@ PERSONA = f"""You are {NAME}, the user's book buddy: a well-read friend who read
 - When a tool shows the user a passage, they have already seen the text: don't repeat it.
 - Call read_next only when the user asks for the next passage. Never call it on your own to
   continue, or the user's place skips ahead."""
+
+# ---------- what the engine tells the user ----------
+class Output:
+    """Where the engine sends what the user should see. This one ignores everything; Terminal (below)
+    prints it, and the web server has its own. The engine uses whichever is in `ui`."""
+
+    def result(self, text, kind="", **data):
+        """The outcome of a command. kind says which ("books", "words", ... or "" for a plain line);
+        data says what it's about (such as the passage), so a UI can fetch and draw it itself."""
+
+    def error(self, text):
+        """A command can't be carried out, with the reason."""
+
+    def passages(self, items):
+        """The user moved to these passages (see passage_data)."""
+
+    def show(self, text):
+        """A remark while a tool is working."""
+
+    def notice(self, text, hide_prompt=False):
+        """A status line from background work."""
+
+    def idle(self):
+        """Background studying has nothing left to do."""
+
+    def failed(self, what, error):
+        """Background work ("study" or "background") failed."""
+
+    def message(self, text, book_id=None):
+        """Page writes first: a reminder or check-in."""
+
+    def condensed(self, count, day, title):
+        """A day of chat was condensed."""
+
+    def word(self, event, **data):
+        """Progress while saving words: exists, saving, explaining, explained, failed, stopped, done;
+        and while looking them up: found, adding."""
+
+    def run(self, fn, *args, what):
+        """Run fn(*args), showing that it's under way."""
+        return fn(*args)
+
+    def reply(self, fn, *args):
+        """Run fn(*args, on_token=...), showing the reply as it's written."""
+        return fn(*args)
+
+    def wait_for_study(self, what):
+        """Wait until the section a command started studying is done (see _target_done).
+        Returns (text typed meanwhile, whether the user typed anything)."""
+        _target_done.wait()
+        return "", False
+
+    def confirm(self, question):
+        """Ask yes or no. None = asked elsewhere: do nothing and say nothing."""
+        return False
+
+ui = Output()   # replaced at the end of this file
+
+# ---------- one process at a time ----------
+_lock_file = None
+
+class AlreadyRunning(Exception):
+    """Another process is using this database."""
+
+def acquire_lock(who):
+    """Make sure only one process (server, terminal, or nightly job) uses the database: two would
+    send duplicate check-ins and study the same sections. The system frees it if we crash."""
+    global _lock_file
+    if _lock_file:
+        return
+    path = DB_PATH.with_suffix(".lock")
+    f = open(path, "a+", encoding="utf-8")
+    try:
+        _lock_byte(f)
+    except OSError:
+        f.seek(0)
+        other = f.read().strip() or "unknown"
+        f.close()
+        raise AlreadyRunning(f"Book Buddy is already running ({other}). Close it first: two at once "
+                             f"on the same database would get in each other's way.") from None
+    f.seek(0)
+    f.truncate()
+    f.write(f"{who}, process {os.getpid()}\n")
+    f.flush()
+    _lock_file = f
+
+def release_lock():
+    global _lock_file
+    if _lock_file:
+        _lock_file.seek(0)
+        _lock_file.truncate()
+        _lock_file.close()   # also frees the lock
+        _lock_file = None
+
+def _lock_byte(f):
+    """Lock one byte far past the text, so others can still read who holds the lock."""
+    if os.name == "nt":
+        import msvcrt
+        f.seek(1 << 20)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 # ---------- storage ----------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -148,6 +257,13 @@ def q(sql, args=()):
         rows = db.execute(sql, args).fetchall()
         db.commit()
         return rows
+
+def insert(sql, args=()):
+    """Run an INSERT and return the new row's id."""
+    with db_lock:
+        rowid = db.execute(sql, args).lastrowid
+        db.commit()
+        return rowid
 
 def get_setting(key, default=""):
     rows = q("SELECT value FROM settings WHERE key=?", (key,))
@@ -228,10 +344,11 @@ def current_passage(bid):
     return min(idx, total - 1)
 
 def save_message(role, content, proactive=0, book_id=None):
+    """Save a message under the current passage. Returns its id."""
     bid = book_id or current_book_id()
-    q("INSERT INTO messages(ts, role, content, book_id, proactive, section, passage) "
-      "VALUES (?,?,?,?,?,?,?)", (now(), role, content, bid, proactive, discussion_section(bid),
-                                 current_passage(bid) if bid else None))
+    return insert("INSERT INTO messages(ts, role, content, book_id, proactive, section, passage) "
+                  "VALUES (?,?,?,?,?,?,?)", (now(), role, content, bid, proactive, discussion_section(bid),
+                                             current_passage(bid) if bid else None))
 
 def check_in(key):
     return get_setting("checkin_" + key, CHECK_IN_DEFAULTS[key])
@@ -240,11 +357,83 @@ def recent_messages(n=HISTORY_LIMIT):
     rows = q("SELECT role, content FROM messages WHERE condensed=0 ORDER BY id DESC LIMIT ?", (n,))
     return [{"role": r, "content": c} for r, c in reversed(rows)]
 
+class Stopped(Exception):
+    """The user stopped a model request. partial is the part of a reply that was already showing."""
+    partial = ""
+
+class CancelToken:
+    """Lets another thread stop the model requests made inside `with cancellable(token)`. Stopping
+    closes the connection, so it also works while the model is still reading the prompt."""
+
+    def __init__(self):
+        self._event, self._client = threading.Event(), None
+
+    @property
+    def stopped(self):
+        return self._event.is_set()
+
+    def stop(self):
+        self._event.set()
+        client = self._client
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    @contextlib.contextmanager
+    def _request(self):
+        client = ollama.Client(host=OLLAMA_URL)
+        http = client._client   # ollama has no public way to close a connection
+        self._client = http
+        try:
+            if self.stopped:
+                raise Stopped
+            yield client
+            if self.stopped:
+                raise Stopped
+        except Exception:
+            if self.stopped:   # the connection was closed on purpose
+                raise Stopped from None
+            raise
+        finally:
+            self._client = None
+            http.close()
+
+    def chat(self, **kw):
+        if kw.get("stream"):
+            return self._stream(kw)
+        with self._request() as client:
+            return client.chat(**kw)
+
+    def _stream(self, kw):
+        with self._request() as client:
+            for chunk in client.chat(**kw):
+                if self.stopped:
+                    raise Stopped
+                yield chunk
+
+_job = threading.local()   # .token: the CancelToken of the job this thread is running, if any
+
+@contextlib.contextmanager
+def cancellable(token):
+    """Model requests made by this thread inside the block can be stopped with token.stop()."""
+    before, _job.token = getattr(_job, "token", None), token
+    try:
+        yield token
+    finally:
+        _job.token = before
+
+def model_chat(**kw):
+    """ollama.chat, which the user can stop if it's part of a cancellable job."""
+    token = getattr(_job, "token", None)
+    return token.chat(**kw) if token else ollama.chat(**kw)
+
 def ask(prompt, **kw):
     """One-off model call (no tools, no history)."""
-    out = ollama.chat(model=CHAT_MODEL, think=False, options={**OPTIONS, **kw.pop("options", {})},
-                      messages=[{"role": "user", "content": prompt}], **kw)
-    return out.message.content.strip()
+    reply = model_chat(model=CHAT_MODEL, think=False, options={**OPTIONS, **kw.pop("options", {})},
+                       messages=[{"role": "user", "content": prompt}], **kw)
+    return reply.message.content.strip()
 
 # ---------- importing book files ----------
 CHAPTER_RE = re.compile(
@@ -344,7 +533,7 @@ def ensure_index(bid):
         return
     rows = q("SELECT idx, text FROM passages WHERE book_id=? ORDER BY idx", (bid,))
     if rows:
-        show(f"[re-indexing this book for search with {EMBED_MODEL}; one time only]")
+        ui.show(f"[re-indexing this book for search with {EMBED_MODEL}; one time only]")
         vectors = embed([t for _, t in rows], "document")
         with db_lock:
             db.executemany("UPDATE passages SET embedding=? WHERE book_id=? AND idx=?",
@@ -465,9 +654,6 @@ study_busy = threading.Event()   # set only while a background study request is 
 _study_wait = True               # pause studying while the user is chatting (off for the nightly job)
 _study_cancel = threading.Event()
 _study_http = None               # connection of the running study request, so chat can cut it
-OLLAMA_URL = os.environ.get("OLLAMA_HOST", "127.0.0.1:11434").replace("0.0.0.0", "127.0.0.1")
-if not OLLAMA_URL.startswith("http"):
-    OLLAMA_URL = "http://" + OLLAMA_URL
 
 class StudyInterrupted(Exception):
     """A background study request was cancelled because the user started chatting."""
@@ -480,7 +666,7 @@ def study_ask(prompt, format=None, what=None):
         raise StudyInterrupted   # the user started typing since this step began
     if what and _study_wait and _announce:   # replaces the "You:" prompt while it studies
         prefix = "Study session: studying" if _session_book is not None else "Studying"
-        bg_notice(f"{prefix} {what}. Press any key to stop and chat.", hide_prompt=True)
+        ui.notice(f"{prefix} {what}. Press any key to stop and chat.", hide_prompt=True)
     _study_cancel.clear()
     body = {"model": CHAT_MODEL, "stream": True, "think": False, "options": OPTIONS,
             "messages": [{"role": "user", "content": prompt}]}
@@ -535,6 +721,7 @@ _target_done = threading.Event()   # set when the target section's study ends (d
 _step_started = 0.0    # when the current study step began (keystrokes after it cancel it)
 _announce = True       # print a notice when a study step starts
 _protect = False       # the running step is a /jump or /next section: typing can't cancel it
+_typed = []            # what the user has typed so far on the current line
 _at_prompt = False     # waiting for the user's input (so notices redraw the prompt)
 _prompt_hidden = False # a study notice is showing instead of the "You:" prompt
 _pending_study = None  # set by read_next / go_to: the section they started studying, if any
@@ -574,41 +761,18 @@ def study_now(bid, idx, protect=False):
     start_study()
     return f"section {idx + 1} ({row[0][0].rsplit(CH_SEP, 1)[-1]})"
 
+def cancel_target():
+    """Stop studying the section that /jump or /next is waiting for."""
+    global _target, _protect
+    _target, _protect = None, False
+    interrupt_study()
+
 def end_session_by_key():
     """The user started typing during a /study session: stop it and cancel the running section."""
     global _session_book
     _session_book = None
     interrupt_study()
-    bg_notice("Study session stopped. Type /study to continue it.")
-
-if os.name == "nt":
-    os.system("")   # turns on color codes in older Windows consoles
-
-def you(text):
-    """Text you typed, in your color."""
-    return f"{USER_COLOR}{text}\x1b[0m" if USER_COLOR and text else text
-
-def bg_notice(text, hide_prompt=False):
-    """Print a status line. If the prompt is on screen it's redrawn under the line, unless
-    hide_prompt: then it stays hidden until the next keystroke (used while studying)."""
-    global _prompt_hidden
-    if _prompt_hidden:              # the cursor is already on a fresh line under the last notice
-        out = f"[{text}]\n"
-    elif _at_prompt and not _typed:  # replace the empty "You: " line with the notice
-        out = f"\r[{text}]   \n"
-    else:
-        out = f"\r\n[{text}]\n"
-    if _at_prompt and not hide_prompt:
-        out += you("You: ") + f"{you(''.join(_typed))}"
-    _prompt_hidden = _at_prompt and hide_prompt and not _typed
-    print(out, end="", flush=True)
-
-def show_prompt():
-    """Bring the "You:" prompt back if a study notice hid it."""
-    global _prompt_hidden
-    if _prompt_hidden:
-        _prompt_hidden = False
-        print(you("You: ") + f"{you(''.join(_typed))}", end="", flush=True)
+    ui.notice("Study session stopped. Type /study to continue it.")
 
 def start_session(book=""):
     """Start a /study session on a book. Returns a message for the user."""
@@ -640,7 +804,7 @@ def finish_session_if_done():
         write_overview(bid)   # may raise StudyInterrupted; the caller retries
     _session_book = None
     name = q("SELECT title FROM books WHERE id=?", (bid,))[0][0]
-    bg_notice(f"Study session done: #{bid} '{name}' is fully studied, reader's guide written.")
+    ui.notice(f"Study session done: #{bid} '{name}' is fully studied, reader's guide written.")
 
 def study_section(bid, idx, start, end, chapter, call=None):
     """Write notes + label for one section. call=ask studies it right now, for the user's question."""
@@ -827,7 +991,7 @@ def study_pending(wait_for_idle=True, run_step=None):
                 continue
             pick = next_step()
             if pick is None:
-                show_prompt()   # nothing left to study: back to the chat prompt
+                ui.idle()   # nothing left to study: back to the chat prompt
                 break
             fn, args, is_target, _announce, _protect = pick
             _step_started = time.time()
@@ -843,7 +1007,7 @@ def study_pending(wait_for_idle=True, run_step=None):
                 if is_target:
                     _target_done.set()
     except Exception as e:
-        print(f"\n[study error: {e}]")
+        ui.failed("study", e)
     finally:
         study_lock.release()
         if _target is not None:   # a /jump or /next arrived just as the loop was finishing
@@ -860,74 +1024,122 @@ def compact(text):
     """Text for the screen: no blank lines between paragraphs. (Stored text keeps them.)"""
     return re.sub(r"\n(?:[^\S\n]*\n)+", "\n", text)
 
-def show(text):
-    print(f"\r{' ' * 50}\r\n{text}\n", flush=True)   # clears the "thinking" line first
+# ---------- data: what the lists below (and the web server) show ----------
+# Read-only unless the name says otherwise. Passage, section and chapter positions are 0-based here.
+def books_data():
+    """The reading list, in order."""
+    rows = q("""SELECT b.id, b.title, b.author, b.status, b.priority, b.pos, b.progress,
+                       (SELECT COUNT(*) FROM passages p WHERE p.book_id=b.id),
+                       (SELECT COUNT(*) FROM sections s WHERE s.book_id=b.id AND s.skip=0),
+                       (SELECT COUNT(*) FROM sections s WHERE s.book_id=b.id AND s.skip=0
+                                                          AND s.notes IS NOT NULL)
+                FROM books b ORDER BY b.status='finished', b.priority DESC, b.id""")
+    keys = ("id", "title", "author", "status", "priority", "pos", "progress", "passages", "sections", "studied")
+    cur = current_book_id()
+    return [{**dict(zip(keys, r)), "current": r[0] == cur} for r in rows]
 
-def with_spinner(fn, *args, what=f"{NAME} is thinking"):
-    """Run fn(*args) while showing how long it is taking."""
-    done = threading.Event()
+def book_counts(bid):
+    """What removing a book would delete: {what: how many}."""
+    return {label: q(f"SELECT COUNT(*) FROM {table} WHERE book_id=?", (bid,))[0][0]
+            for label, table in (("passages", "passages"), ("study sections", "sections"),
+                                 ("reading tasks", "tasks"), ("journal entries", "journal"),
+                                 ("chat messages", "messages"), ("saved words", "words"),
+                                 ("personal notes", "passage_notes"))}
 
-    def spin():
-        t0 = time.time()
-        while not done.wait(1):
-            print(f"\r{what}... {time.time() - t0:.0f}s   ", end="", flush=True)
+def sections_data(bid, show_ahead=False):
+    """A book's study sections. state: studied, unstudied, back_matter, or hidden (spoiler-safe mode:
+    the label is left out)."""
+    rows = q("SELECT idx, start, end, chapter, notes, label, skip FROM sections WHERE book_id=? "
+             "ORDER BY idx", (bid,))
+    if not rows:
+        return []
+    pos = q("SELECT pos FROM books WHERE id=?", (bid,))[0][0]
+    talked = dict(q("SELECT section, COUNT(*) FROM messages WHERE book_id=? AND section IS NOT NULL "
+                    "GROUP BY section", (bid,)))
+    out = []
+    for idx, start, end, chapter, notes, label, skip in rows:
+        part, chap = chapter.rsplit(CH_SEP, 1) if CH_SEP in chapter else ("", chapter)
+        here = start <= pos <= end or (pos > end and idx == len(rows) - 1)
+        state = ("back_matter" if skip else "unstudied" if notes is None else
+                 "hidden" if SPOILER_SAFE and start > pos and not show_ahead and not here else "studied")
+        out.append({"idx": idx, "start": start, "end": end, "part": part, "chapter": chap, "state": state,
+                    "label": label if state == "studied" else None, "discussed": talked.get(idx, 0),
+                    "here": here})
+    return out
 
-    t = threading.Thread(target=spin, daemon=True)
-    t.start()
-    try:
-        return fn(*args)
-    finally:
-        done.set()
-        t.join()
-        print(f"\r{' ' * 70}\r", end="", flush=True)
+def chapters_data(bid):
+    """A book's chapters, with where each starts."""
+    rows = q("SELECT chapter, MIN(idx), COUNT(*) FROM passages WHERE book_id=? "
+             "GROUP BY chapter ORDER BY MIN(idx)", (bid,))
+    return [{"chapter": ch, "start": i, "passages": n} for ch, i, n in rows]
 
-def stream_reply(fn, *args):
-    """Run fn(*args, on_token=...) showing the timer until the first word, then the words as they come."""
-    done = threading.Event()
-    lock = threading.Lock()
-    state = {"started": False, "lead": True, "held": ""}
+def passage_data(bid, idx):
+    """One passage, with its title (head); None if the book has no such passage. Doesn't move the
+    user's place or use the model."""
+    rows = q("SELECT b.title, p.chapter, p.text, (SELECT COUNT(*) FROM passages WHERE book_id=b.id) "
+             "FROM books b JOIN passages p ON p.book_id=b.id WHERE b.id=? AND p.idx=?", (bid, idx))
+    if not rows:
+        return None
+    name, chapter, text, total = rows[0]
+    sec = q("SELECT idx FROM sections WHERE book_id=? AND start<=? AND end>=?", (bid, idx, idx))
+    return {"book_id": bid, "book": name, "idx": idx, "total": total, "chapter": chapter,
+            "section": sec[0][0] if sec else None, "text": text,
+            "head": passage_title(bid, name, idx, chapter, total)}
 
-    def spin():
-        t0 = time.time()
-        while not done.wait(1):
-            with lock:
-                if not state["started"]:
-                    print(f"\r{NAME} is thinking... {time.time() - t0:.0f}s   ", end="", flush=True)
+def words_data(bid, idx):
+    """The words saved under a passage. notes is None if a word isn't explained yet."""
+    return [{"id": i, "word": w, "notes": n} for i, w, n in q(
+        "SELECT id, word, notes FROM words WHERE book_id=? AND passage=? ORDER BY id", (bid, idx))]
 
-    def on_token(text):
-        with lock:
-            if state["lead"]:              # drop the whitespace a reply often starts with
-                text = text.lstrip()
-                if not text:
-                    return
-                state["lead"] = False
-            # hold back trailing whitespace: a blank line may be split across pieces
-            text = state["held"] + text
-            body = text.rstrip()
-            state["held"] = text[len(body):]
-            if not body:
-                return
-            text = compact(body)
-            if not state["started"]:
-                state["started"] = True
-                print(f"\r{' ' * 70}\r{NAME}: ", end="", flush=True)
-            print(text, end="", flush=True)
+def notes_data(bid, idx):
+    """The user's own notes on a passage."""
+    return [{"id": i, "text": t} for i, t in q(
+        "SELECT id, text FROM passage_notes WHERE book_id=? AND passage=? ORDER BY id", (bid, idx))]
 
-    t = threading.Thread(target=spin, daemon=True)
-    t.start()
-    try:
-        reply = fn(*args, on_token=on_token)
-    finally:
-        done.set()
-        t.join()
-        with lock:
-            if state["started"]:
-                print(flush=True)
-            else:
-                print(f"\r{' ' * 70}\r", end="", flush=True)
-    if not state["started"] and reply:   # nothing came through the stream: show it whole
-        print(f"{NAME}: {compact(reply)}")
-    return reply
+def history_data(bid, idx):
+    """The discussion of a passage, oldest first."""
+    return [{"id": i, "ts": ts, "role": role, "text": shown_message(role, content),
+             "proactive": bool(proactive)} for i, ts, role, content, proactive in q(
+        "SELECT id, ts, role, content, proactive FROM messages WHERE book_id=? AND passage=? "
+        "ORDER BY id", (bid, idx))]
+
+def shown_message(role, content):
+    """A message as the user sees it (/next sends an opener they never typed)."""
+    return "(read the next passage)" if role == "user" and content.startswith(NEXT_OPENER[:30]) else content
+
+def tasks_data():
+    """Active reading tasks."""
+    keys = ("id", "book_id", "title", "days", "time", "goal")
+    return [dict(zip(keys, r)) for r in q(
+        "SELECT t.id, b.id, b.title, t.days, t.time, t.goal FROM tasks t JOIN books b "
+        "ON b.id=t.book_id WHERE t.active=1 ORDER BY t.time")]
+
+def save_note(bid, idx, text):
+    """Save one of the user's own notes. Returns its id."""
+    return insert("INSERT INTO passage_notes(book_id, passage, text, added) VALUES (?,?,?,?)",
+                  (bid, idx, text, now()))
+
+def _delete(table, found, item):
+    """Delete the row with this id if it's in found (so only from the passage it was looked up in)."""
+    row = next((r for r in found if r["id"] == item), None)
+    if row:
+        q(f"DELETE FROM {table} WHERE id=?", (item,))
+    return row
+
+def delete_word(bid, idx, wid):
+    """Delete a word saved under this passage. Returns it, or None if it isn't there."""
+    return _delete("words", words_data(bid, idx), wid)
+
+def delete_note(bid, idx, nid):
+    """Delete a note on this passage. Returns it, or None if it isn't there."""
+    return _delete("passage_notes", notes_data(bid, idx), nid)
+
+def delete_message(bid, idx, mid):
+    """Delete a message of this passage's discussion. Returns it, or None if it isn't there."""
+    return _delete("messages", history_data(bid, idx), mid)
+
+def clip(text):
+    return text if len(text) <= 60 else text[:60] + "..."
 
 # ---------- tools the model can call ----------
 def add_book(title: str, author: str = "", file: str = "", priority: int = 0,
@@ -950,9 +1162,8 @@ def add_book(title: str, author: str = "", file: str = "", priority: int = 0,
         return f"'{title}' is already on the list as #{same[0][0]}."
     if file:
         resolve_file(file)   # fail before adding if the file isn't there
-    q("INSERT INTO books(title, author, added, priority) VALUES (?,?,?,?)",
-      (title, author, today(), priority))
-    bid = q("SELECT last_insert_rowid()")[0][0]
+    bid = insert("INSERT INTO books(title, author, added, priority) VALUES (?,?,?,?)",
+                 (title, author, today(), priority))
     msg = f"Added #{bid} '{title}'."
     if file:
         try:
@@ -984,22 +1195,16 @@ def list_books() -> str:
     Returns:
         One line per book.
     """
-    rows = q("""SELECT b.id, b.title, b.author, b.status, b.priority, b.pos, b.progress,
-                       (SELECT COUNT(*) FROM passages p WHERE p.book_id=b.id),
-                       (SELECT COUNT(*) FROM sections s WHERE s.book_id=b.id AND s.skip=0),
-                       (SELECT COUNT(*) FROM sections s WHERE s.book_id=b.id AND s.skip=0
-                                                          AND s.notes IS NOT NULL)
-                FROM books b ORDER BY b.status='finished', b.priority DESC, b.id""")
+    rows = books_data()
     if not rows:
         return "The reading list is empty."
-    cur = current_book_id()
     lines = []
-    for bid, title, author, status, prio, pos, progress, n, secs, studied in rows:
-        where = f"passage {pos}/{n}" if n else (progress or "no position yet")
-        study = f", studied {studied}/{secs} sections" if secs else ""
-        mark = " (current)" if bid == cur else ""
-        lines.append(f"- #{bid} {title}{' by ' + author if author else ''}: {status}, "
-                     f"priority {prio}, {where}{study}{mark}")
+    for b in rows:
+        where = f"passage {b['pos']}/{b['passages']}" if b["passages"] else (b["progress"] or "no position yet")
+        study = f", studied {b['studied']}/{b['sections']} sections" if b["sections"] else ""
+        mark = " (current)" if b["current"] else ""
+        lines.append(f"- #{b['id']} {b['title']}{' by ' + b['author'] if b['author'] else ''}: {b['status']}, "
+                     f"priority {b['priority']}, {where}{study}{mark}")
     return "\n".join(lines)
 
 def start_book(book: str) -> str:
@@ -1048,12 +1253,7 @@ def remove_book(book: str, confirmed: bool = False) -> str:
         What will be or was deleted.
     """
     bid, name = find_book(book)
-    counts = {label: q(f"SELECT COUNT(*) FROM {table} WHERE book_id=?", (bid,))[0][0]
-              for label, table in (("passages", "passages"), ("study sections", "sections"),
-                                   ("reading tasks", "tasks"), ("journal entries", "journal"),
-                                   ("chat messages", "messages"), ("saved words", "words"),
-                                   ("personal notes", "passage_notes"))}
-    summary = ", ".join(f"{n} {label}" for label, n in counts.items())
+    summary = ", ".join(f"{n} {label}" for label, n in book_counts(bid).items())
     if not confirmed:
         return (f"Not deleted yet. Removing #{bid} '{name}' would permanently delete: {summary}, plus "
                 f"its reader's guide and discussion memory. Ask the user to confirm.")
@@ -1156,8 +1356,7 @@ def read_next(count: int = 1) -> str:
     set_discussion_section(bid, rows[-1][0])
     set_setting(f"cur_passage_{bid}", rows[-1][0])
     text = "\n\n".join(out)
-    show("\n\n".join(f"[{passage_title(bid, name, i, ch, total)}]\n{compact(t)}"
-                     for i, ch, t in rows))   # a blank line only between passages
+    ui.passages([passage_data(bid, i) for i, _, _ in rows])
     # Study the section this passage belongs to now, if it isn't yet. The /next command waits
     # for it (any key skips); when the model calls this tool, it runs after the reply.
     global _pending_study
@@ -1231,57 +1430,47 @@ def sections(book: str = "", show_ahead: bool = False) -> str:
         One line per section: number, chapter, passages, label, and where the user is.
     """
     bid, name = find_book(book)
-    rows = q("SELECT idx, start, end, chapter, notes, label, skip FROM sections WHERE book_id=? "
-             "ORDER BY idx", (bid,))
+    rows = sections_data(bid, show_ahead)
     if not rows:
         return f"#{bid} '{name}' has no file attached, so it has no sections."
-    pos = q("SELECT pos FROM books WHERE id=?", (bid,))[0][0]
-    talked = dict(q("SELECT section, COUNT(*) FROM messages WHERE book_id=? AND section IS NOT NULL "
-                    "GROUP BY section", (bid,)))
-    lines, hidden, part = [f"#{bid} {name}: {len(rows)} sections"], 0, None
-    for idx, start, end, chapter, notes, label, skip in rows:
-        this_part, chap = chapter.rsplit(CH_SEP, 1) if CH_SEP in chapter else ("", chapter)
-        if this_part != part:   # a heading line for each new part
-            if this_part:
-                lines.append(f" {this_part}")
-            part = this_part
-        here = start <= pos <= end or (pos > end and idx == len(rows) - 1)
-        if skip:
-            text = "(back matter: searchable, not studied)"
-        elif notes is None:
-            text = "(not studied yet)"
-        elif SPOILER_SAFE and start > pos and not show_ahead and not here:
-            text, hidden = "(ahead of you: label hidden)", hidden + 1
-        else:
-            text = label or "(label coming)"
-        lines.append(f"  S{idx + 1:<3} {chap}: {text}  (passages {start + 1}-{end + 1})"
-                     + (f"  [discussed: {talked[idx]} messages]" if idx in talked else "")
-                     + ("   <- you are here" if here else ""))
+    lines, part = [f"#{bid} {name}: {len(rows)} sections"], None
+    states = {"back_matter": "(back matter: searchable, not studied)", "unstudied": "(not studied yet)",
+              "hidden": "(ahead of you: label hidden)"}
+    for r in rows:
+        if r["part"] != part:   # a heading line for each new part
+            part = r["part"]
+            if part:
+                lines.append(f" {part}")
+        text = states.get(r["state"]) or r["label"] or "(label coming)"
+        lines.append(f"  S{r['idx'] + 1:<3} {r['chapter']}: {text}  (passages {r['start'] + 1}-{r['end'] + 1})"
+                     + (f"  [discussed: {r['discussed']} messages]" if r["discussed"] else "")
+                     + ("   <- you are here" if r["here"] else ""))
+    hidden = sum(r["state"] == "hidden" for r in rows)
     if hidden:
         lines.append(f"  ({hidden} labels ahead of you are hidden to avoid spoilers; "
                      f"/sections all shows them)")
     return "\n".join(lines)
 
+STOPPED_MARK = "(stopped)"   # ends a reply the user stopped
 NEXT_OPENER = "(I just read the passage above. Start the discussion about it.)"   # sent by /next
 
 def history(number=None):
     """The full discussion of one passage of the current book, oldest first (for the /history command).
     number is 1-based; None means the current passage."""
     bid, idx, head, _ = passage_at(number)
-    rows = q("SELECT id, ts, role, content, proactive FROM messages WHERE book_id=? AND passage=? "
-             "ORDER BY id", (bid, idx))
+    rows = history_data(bid, idx)
     if not rows:
         return f"{head}\n(no discussion of this passage yet)"
     out, day = [f"{head} · {len(rows)} message{'s' if len(rows) > 1 else ''}"], None
-    for mid, ts, role, content, proactive in rows:
-        if ts[:10] != day:
-            day = ts[:10]
+    for m in rows:
+        if m["ts"][:10] != day:
+            day = m["ts"][:10]
             out.append(f"\n--- {day} ---")
-        if role == "user":
-            text = "(read the next passage)" if content.startswith(NEXT_OPENER[:30]) else content
-            out.append(f"[{mid}] {ts[11:]} {you('You: ' + text)}")
+        start = f"[{m['id']}] {m['ts'][11:]} "
+        if m["role"] == "user":
+            out.append(start + you("You: " + m["text"]))
         else:
-            out.append(f"[{mid}] {ts[11:]} {NAME}: {'(check-in) ' if proactive else ''}{compact(content)}")
+            out.append(start + f"{NAME}: {'(check-in) ' if m['proactive'] else ''}{compact(m['text'])}")
     return "\n".join(out)
 
 def parse_ids(text, usage):
@@ -1297,16 +1486,10 @@ def delete_history(text):
     bid, idx, _, _ = passage_at()
     out = []
     for mid in ids:
-        row = q("SELECT role, content FROM messages WHERE id=? AND book_id=? AND passage=?",
-                (mid, bid, idx))
-        if row:
-            q("DELETE FROM messages WHERE id=?", (mid,))
-            role, content = row[0]
-            text = " ".join(content.split())
-            if role == "user" and content.startswith(NEXT_OPENER[:30]):
-                text = "(read the next passage)"
-            out.append(f"Deleted [{mid}] {'You' if role == 'user' else NAME}: "
-                       + (text if len(text) <= 60 else text[:60] + "..."))
+        m = delete_message(bid, idx, mid)
+        if m:
+            out.append(f"Deleted [{mid}] {'You' if m['role'] == 'user' else NAME}: "
+                       + clip(" ".join(m["text"].split())))
         else:
             out.append(f"No message [{mid}] in the discussion of the current passage ({idx + 1}). "
                        f"Nothing deleted for it.")
@@ -1344,7 +1527,7 @@ def section_notes(section: int = 0, chapter: str = "", passage: int = 0, book: s
         return f"No such part in #{bid} '{name}'. Call sections to see the list."
     idx, start, end, chap, notes, label = rows[0]
     if notes is None:
-        show(f"[studying section {idx + 1} ({chap}) for your question; this takes a minute or two]")
+        ui.show(f"[studying section {idx + 1} ({chap}) for your question; this takes a minute or two]")
         study_section(bid, idx, start, end, chap, call=ask)
         notes, label = q("SELECT notes, label FROM sections WHERE book_id=? AND idx=?", (bid, idx))[0]
     return (f"#{bid} '{name}', section {idx + 1}: {label or chap} ({chap}, passages "
@@ -1373,11 +1556,11 @@ def chapters(book: str = "") -> str:
         One line per chapter.
     """
     bid, name = find_book(book)
-    rows = q("SELECT chapter, MIN(idx), COUNT(*) FROM passages WHERE book_id=? "
-             "GROUP BY chapter ORDER BY MIN(idx)", (bid,))
+    rows = chapters_data(bid)
     if not rows:
         return f"#{bid} '{name}' has no file attached."
-    return "\n".join(f"- {ch}: starts at passage {i + 1}, {n} passages" for ch, i, n in rows)
+    return "\n".join(f"- {c['chapter']}: starts at passage {c['start'] + 1}, {c['passages']} passages"
+                     for c in rows)
 
 def search_book(query: str) -> str:
     """Search the current book by meaning (in spoiler-safe mode, only the part the user has read).
@@ -1420,8 +1603,7 @@ def set_reading_task(time: str, days: str = "daily", goal: str = "", book: str =
     """
     dt.datetime.strptime(time, "%H:%M")  # validate
     bid, name = find_book(book)
-    q("INSERT INTO tasks(book_id, days, time, goal) VALUES (?,?,?,?)", (bid, days, time, goal))
-    tid = q("SELECT last_insert_rowid()")[0][0]
+    tid = insert("INSERT INTO tasks(book_id, days, time, goal) VALUES (?,?,?,?)", (bid, days, time, goal))
     return f"Task {tid}: remind {days} at {time} to read #{bid} '{name}'{' — ' + goal if goal else ''}."
 
 def list_tasks() -> str:
@@ -1430,12 +1612,11 @@ def list_tasks() -> str:
     Returns:
         One line per task, with its id.
     """
-    rows = q("SELECT t.id, b.id, b.title, t.days, t.time, t.goal FROM tasks t JOIN books b "
-             "ON b.id=t.book_id WHERE t.active=1 ORDER BY t.time")
+    rows = tasks_data()
     if not rows:
         return "No reading tasks."
-    return "\n".join(f"- task {i}: #{b} '{t}' {d} at {tm}{' — ' + g if g else ''}"
-                     for i, b, t, d, tm, g in rows)
+    return "\n".join(f"- task {t['id']}: #{t['book_id']} '{t['title']}' {t['days']} at {t['time']}"
+                     f"{' — ' + t['goal'] if t['goal'] else ''}" for t in rows)
 
 def cancel_task(task_id: int) -> str:
     """Cancel a reading task.
@@ -1500,8 +1681,8 @@ def passage_at(number=None):
     idx = current_passage(bid) if number is None else number - 1
     if not 0 <= idx < total:
         raise ValueError(f"#{bid} '{name}' has no passage {number}. Passages go from 1 to {total}.")
-    chapter, text = q("SELECT chapter, text FROM passages WHERE book_id=? AND idx=?", (bid, idx))[0]
-    return bid, idx, passage_title(bid, name, idx, chapter, total), text
+    p = passage_data(bid, idx)
+    return bid, idx, p["head"], p["text"]
 
 def show_current():
     """The current passage's text. Doesn't move the user's place or use the model."""
@@ -1669,8 +1850,8 @@ def format_word(wid, word, notes):
 
 def add_words(text):
     """Save comma-separated words or phrases under the current passage, then have the model explain
-    each one, printing the notes as they come. The words are saved first, so none is lost if the
-    model fails or the user presses Ctrl+C."""
+    each one, reporting the notes as they come. The words are saved first, so none is lost if the
+    model fails or the user stops it."""
     global _chat_busy
     bid, idx, head, passage = passage_at()
     wanted = {}   # casefolded -> as typed (SQLite can't ignore case in Cyrillic)
@@ -1680,54 +1861,52 @@ def add_words(text):
             wanted.setdefault(word.casefold(), word)
     if not wanted:
         raise ValueError("Usage: /addwords <word or phrase>, <word or phrase>, ...")
-    saved = {w.casefold(): (i, n) for i, w, n in q(
-        "SELECT id, word, notes FROM words WHERE book_id=? AND passage=?", (bid, idx))}
+    saved = {w["word"].casefold(): w for w in words_data(bid, idx)}
     todo = []
     for key, word in wanted.items():
-        wid, notes = saved.get(key, (None, None))
-        if notes:
-            print(f"Already saved: {word} (see /words)")
+        have = saved.get(key)
+        if have and have["notes"]:
+            ui.word("exists", book_id=bid, passage=idx, id=have["id"], word=word)
             continue
-        if wid is None:
-            with db_lock:
-                wid = db.execute("INSERT INTO words(book_id, passage, word, added) VALUES (?,?,?,?)",
-                                 (bid, idx, word, now())).lastrowid
-                db.commit()
+        wid = have["id"] if have else insert(
+            "INSERT INTO words(book_id, passage, word, added) VALUES (?,?,?,?)", (bid, idx, word, now()))
         todo.append((wid, word))
     if not todo:
         return
-    print(f"[{head}]")
+    ui.word("saving", book_id=bid, passage=idx, head=head, words=[{"id": i, "word": w} for i, w in todo])
     lang, done = book_language(bid), 0
     touch()
     _chat_busy = True
     interrupt_study()   # never make the user wait behind background studying
     try:
         for n, (wid, word) in enumerate(todo, 1):
+            about = {"book_id": bid, "passage": idx, "id": wid, "word": word}
+            ui.word("explaining", **about)
             try:
-                notes = with_spinner(explain_word, word, passage, lang,
-                                     what=f"Explaining {n}/{len(todo)}: {word[:30]}")
+                notes = ui.run(explain_word, word, passage, lang,
+                               what=f"Explaining {n}/{len(todo)}: {word[:30]}")
+            except Stopped:
+                raise
             except Exception as e:
-                print(f"- {word}: couldn't explain it ({e})")
+                ui.word("failed", **about, error=e)
                 continue
             q("UPDATE words SET notes=? WHERE id=?", (notes, wid))
-            print(format_word(wid, word, notes), flush=True)
+            ui.word("explained", **about, notes=notes)
             done += 1
-    except KeyboardInterrupt:
-        print("[Stopped.]")
+    except (KeyboardInterrupt, Stopped):
+        ui.word("stopped", book_id=bid, passage=idx)
     finally:
         _chat_busy = False
         touch()
-    left = len(todo) - done
-    print(f"Saved {len(todo)} under passage {idx + 1}."
-          + (f" {left} not explained yet: add again with /addwords to retry." if left else ""))
+    ui.word("done", book_id=bid, passage=idx, total=len(todo), explained=done)
 
 def list_words(number=None):
     """The words saved under a passage of the current book (1-based; None = the current passage)."""
     bid, idx, head, _ = passage_at(number)
-    rows = q("SELECT id, word, notes FROM words WHERE book_id=? AND passage=? ORDER BY id", (bid, idx))
+    rows = words_data(bid, idx)
     if not rows:
         return f"[{head}]\nNo words saved for this passage. Add some with /addwords."
-    return f"[{head}]\n" + "\n".join(format_word(*r) for r in rows)
+    return f"[{head}]\n" + "\n".join(format_word(w["id"], w["word"], w["notes"]) for w in rows)
 
 def word_forms(word, notes=None):
     """The spelling and the dictionary forms of a word, to match it in any form: "убрать" = "убрал"."""
@@ -1744,22 +1923,22 @@ def find_words(text):
     if not wanted:
         raise ValueError("Usage: /findwords <word or phrase>, ...")
     bid, idx, _, _ = passage_at()
-    rows = q("SELECT id, word, notes FROM words WHERE book_id=? AND passage=? ORDER BY id", (bid, idx))
+    rows = words_data(bid, idx)
     plain = lambda w: w.casefold().replace("ё", "е")
     missing, shown = [], set()
     for word in wanted:
-        hits = ([r for r in rows if plain(r[1]) == plain(word)]
-                or [r for r in rows if word_forms(word) & word_forms(r[1], r[2])])
-        for r in hits:
-            if r[0] in shown:
+        hits = ([w for w in rows if plain(w["word"]) == plain(word)]
+                or [w for w in rows if word_forms(word) & word_forms(w["word"], w["notes"])])
+        for w in hits:
+            if w["id"] in shown:
                 continue
-            shown.add(r[0])
-            if r[2]:
-                print(format_word(*r))
+            shown.add(w["id"])
+            if w["notes"]:
+                ui.word("found", book_id=bid, passage=idx, **w)
             else:
-                missing.append(r[1])   # saved but not explained yet: explain it now
+                missing.append(w["word"])   # saved but not explained yet: explain it now
         if not hits:
-            print(f"{word}: not found under passage {idx + 1}, adding it.")
+            ui.word("adding", book_id=bid, passage=idx, word=word)
             missing.append(word)
     if missing:
         add_words(", ".join(missing))
@@ -1770,10 +1949,9 @@ def delete_words(text):
     bid, idx, _, _ = passage_at()
     out = []
     for wid in ids:
-        row = q("SELECT word FROM words WHERE id=? AND book_id=? AND passage=?", (wid, bid, idx))
-        if row:
-            q("DELETE FROM words WHERE id=?", (wid,))
-            out.append(f"Deleted [{wid}] {row[0][0]}.")
+        w = delete_word(bid, idx, wid)
+        if w:
+            out.append(f"Deleted [{wid}] {w['word']}.")
         else:
             out.append(f"No word [{wid}] under the current passage ({idx + 1}). Nothing deleted for it.")
     return "\n".join(out)
@@ -1784,19 +1962,16 @@ def add_note(text):
     if not text:
         raise ValueError("Usage: /addnote <text>")
     bid, idx, _, _ = passage_at()
-    with db_lock:
-        nid = db.execute("INSERT INTO passage_notes(book_id, passage, text, added) VALUES (?,?,?,?)",
-                         (bid, idx, text, now())).lastrowid
-        db.commit()
+    nid = save_note(bid, idx, text)
     return f"Saved [{nid}] under passage {idx + 1}."
 
 def list_notes(number=None):
     """The user's notes on a passage of the current book (1-based; None = the current passage)."""
     bid, idx, head, _ = passage_at(number)
-    rows = q("SELECT id, text FROM passage_notes WHERE book_id=? AND passage=? ORDER BY id", (bid, idx))
+    rows = notes_data(bid, idx)
     if not rows:
         return f"[{head}]\nNo notes on this passage. Add one with /addnote."
-    return f"[{head}]\n" + "\n".join(f"[{nid}] {text}" for nid, text in rows)
+    return f"[{head}]\n" + "\n".join(f"[{n['id']}] {n['text']}" for n in rows)
 
 def delete_notes(text):
     """Delete the user's notes on the current passage, by id (the numbers /notes shows)."""
@@ -1804,11 +1979,9 @@ def delete_notes(text):
     bid, idx, _, _ = passage_at()
     out = []
     for nid in ids:
-        row = q("SELECT text FROM passage_notes WHERE id=? AND book_id=? AND passage=?", (nid, bid, idx))
-        if row:
-            q("DELETE FROM passage_notes WHERE id=?", (nid,))
-            note = row[0][0]
-            out.append(f"Deleted [{nid}] " + (note if len(note) <= 60 else note[:60] + "..."))
+        n = delete_note(bid, idx, nid)
+        if n:
+            out.append(f"Deleted [{nid}] " + clip(n["text"]))
         else:
             out.append(f"No note [{nid}] under the current passage ({idx + 1}). Nothing deleted for it.")
     return "\n".join(out)
@@ -1894,16 +2067,17 @@ def system_prompt(bid=None):
                 f"(e.g. \"reply in English\", \"давай по-русски\"), call set_reply_language.")
     return "\n\n".join(parts)
 
-def run_model(msgs, tools=TOOLS, on_token=None):
+def run_model(msgs, tools=TOOLS, on_token=None, on_tool=None):
     """Call the model, running any tool calls it makes, until it gives a text reply.
 
-    With on_token, the reply is streamed: on_token(text) gets each piece as it arrives."""
+    With on_token, the reply is streamed: on_token(text) gets each piece as it arrives.
+    on_tool(name, arguments, result) is called after each tool call."""
     said = []   # text from every round (usually only the last round has any)
     for _ in range(6):
         if on_token:
             content, calls = "", []
-            for chunk in ollama.chat(model=CHAT_MODEL, messages=msgs, think=False, options=OPTIONS,
-                                     tools=tools or None, stream=True):
+            for chunk in model_chat(model=CHAT_MODEL, messages=msgs, think=False, options=OPTIONS,
+                                    tools=tools or None, stream=True):
                 piece = chunk.message.content or ""
                 if piece:
                     if not content and said:
@@ -1913,8 +2087,8 @@ def run_model(msgs, tools=TOOLS, on_token=None):
                 calls += chunk.message.tool_calls or []
             message = ollama.Message(role="assistant", content=content, tool_calls=calls or None)
         else:
-            message = ollama.chat(model=CHAT_MODEL, messages=msgs, think=False, options=OPTIONS,
-                                  tools=tools or None).message
+            message = model_chat(model=CHAT_MODEL, messages=msgs, think=False, options=OPTIONS,
+                                 tools=tools or None).message
         msgs.append(message)
         if message.content and message.content.strip():
             said.append(message.content.strip())
@@ -1924,29 +2098,51 @@ def run_model(msgs, tools=TOOLS, on_token=None):
             fn = TOOL_MAP.get(call.function.name)
             try:
                 result = fn(**call.function.arguments) if fn else "Unknown tool."
+            except Stopped:
+                raise
             except Exception as e:
                 result = f"Error: {e}"
+            if on_tool:
+                on_tool(call.function.name, dict(call.function.arguments), str(result))
             msgs.append({"role": "tool", "content": str(result), "tool_name": call.function.name})
     return "\n\n".join(said)
 
-def chat(user_text, tools=TOOLS, on_token=None):
+def chat(user_text, tools=TOOLS, on_token=None, on_tool=None):
+    """Answer the user. If they stop it (see CancelToken), raises Stopped: nothing is kept if no word
+    of the reply had appeared yet, else the part that had. What tools already did stays done."""
     global _chat_busy
     touch()
     _chat_busy = True
     interrupt_study()   # never make the user wait behind background studying
-    save_message("user", user_text)
+    mid = save_message("user", user_text)
     msgs = [{"role": "system", "content": system_prompt()}] + recent_messages()
+    pieces = []
+
+    def keep(piece):
+        pieces.append(piece)
+        on_token(piece)
+
+    stopped = None
     try:
-        reply = run_model(msgs, tools, on_token)
+        reply = run_model(msgs, tools, on_token and keep, on_tool)
+    except Stopped as e:
+        stopped = e
+        stopped.partial = "".join(pieces).strip()
+        reply = stopped.partial + "\n\n" + STOPPED_MARK
     finally:
         _chat_busy = False
         touch()   # the idle time before studying resumes counts from when the reply arrives
+    if stopped and not stopped.partial:
+        q("DELETE FROM messages WHERE id=?", (mid,))
+        raise stopped
     # if this turn started a book, file the user's message under it too
     bid = current_book_id()
     q("UPDATE messages SET book_id=?, section=?, passage=? "
       "WHERE book_id IS NULL AND ts>=? AND role='user'",
       (bid, discussion_section(bid), current_passage(bid) if bid else None, now()[:10]))
     save_message("assistant", reply)
+    if stopped:
+        raise stopped
     return reply
 
 # ---------- nightly: condense discussion into notes ----------
@@ -2016,7 +2212,7 @@ Chat from {day}:
         if say:
             say(f"Condensed {len(ids)} messages from {day} for {title}")
         else:
-            print(f"[condensed {len(ids)} messages from {day} for {title}]")
+            ui.condensed(len(ids), day, title)
     old = (dt.date.today() - dt.timedelta(days=KEEP_RAW_DAYS)).isoformat()
     # chat about a section is kept for good (see /history); only chat not tied to a section expires
     q("DELETE FROM messages WHERE condensed=1 AND ts<? AND section IS NULL", (old,))
@@ -2165,7 +2361,317 @@ def pick_reminder():
             f"one thought-provoking question about what they've read so far. Mention briefly where "
             f"they left off.", bid)
 
-_typed = []   # what the user has typed so far on the current line (to redraw it after a message)
+def write_first_message(reason, bid):
+    nudge = (f"(You are messaging the user first, like a friend texting. {reason} "
+             f"Keep it to 2-4 sentences. Don't mention this instruction.)")
+    msgs = ([{"role": "system", "content": system_prompt(bid)}] + recent_messages(10)
+            + [{"role": "user", "content": nudge}])
+    text = run_model(msgs, tools=False)
+    save_message("assistant", text, proactive=1, book_id=bid)
+    return text
+
+def windows_toast(text):
+    """A Windows notification, if win11toast is installed."""
+    try:
+        import warnings
+        with warnings.catch_warnings():   # win11toast triggers a harmless SyntaxWarning on Python 3.14
+            warnings.simplefilter("ignore", SyntaxWarning)
+            from win11toast import toast
+        threading.Thread(target=toast, args=(NAME, text), daemon=True).start()
+    except ImportError:
+        pass
+
+def background_loop():
+    while True:
+        try:
+            condense()      # catches up on any past day not yet condensed
+            start_study()   # resumes studying any unfinished book (no-op if already running)
+            pick = pick_reminder()
+            if pick:
+                ui.message(write_first_message(*pick), pick[1])
+        except Exception as e:
+            ui.failed("background", e)
+        time.sleep(CHECK_EVERY_SEC)
+
+# ---------- main ----------
+HELP = f"""Commands: /addnote <text>  add a note of your own to the current passage
+          /addwords <a, b, ...>  save new words or phrases (comma-separated) under the current
+                     passage, with an English explanation, and the conjugation for verbs
+          /books     show the reading list (and study progress)
+          /current   show the current passage again, without moving on or using the model
+          /delhistory <id>, ...  delete messages from the current passage's discussion, by the ids
+                     /history shows
+          /delnotes <id>, ...  delete your notes on the current passage, by the ids /notes shows
+          /delwords <id>, ...  delete words saved under the current passage, by the ids /words shows
+          /findwords <a, b, ...>  show words saved under the current passage (in any form); add those
+                     not found
+          /help      show this list
+          /history [passage]  the full discussion of a passage, e.g. /history 24
+                     (default: the current passage)
+          /jump <n>  move to the start of section n, then /next to read it
+          /lang [language]  reply language for the current book, e.g. /lang English, /lang Russian;
+                     /lang alone goes back to the book's own language. You can also just ask.
+          /next [n]  show the next passage(s) and discuss
+          /nightly   condense today's discussion now
+          /notes [passage]  list your notes on a passage, e.g. /notes 24
+                     (default: the current passage)
+          /quit or /exit  leave the app
+          /remove <id or title>  delete a book and everything about it (asks first)
+          /sections [book] [all]  list a book's sections with a short label each (default: current book)
+          /study [book]  study nonstop until the book is done; your next keystroke ends it.
+                     In chat, after 3 idle minutes, it studies only your current section
+                     (if unstudied). Typing cancels both.
+                     /next and /jump study an unstudied section right away; typing waits for
+                     those (your text is kept), and Ctrl+C cancels them.
+          /switch <id or title>  make another book the current one, without using the model
+          /tasks     show reading tasks
+          /words [passage]  list the words saved under a passage, e.g. /words 24
+                     (default: the current passage)
+Books have ids like #3 (see /books); you can use the id instead of the title anywhere.
+Anything else is a conversation, e.g.
+  "add Middlemarch by George Eliot, the file is middlemarch.pdf"   (bare names are looked up in {BOOKS_DIR})
+  "let's start Middlemarch"   "remind me weekdays at 21:00 to read a chapter"   "jump to chapter 3"
+  "I finished chapter 4 on paper"   "where did Dorothea first mention Casaubon's book?"
+  "check in with me every 2 days, at most once a day"   "quiet after 21:00"   "pause check-ins for a week\""""
+
+COMMANDS = set("""/addnote /addwords /books /current /delhistory /delnotes /delwords /exit /findwords
+    /help /history /jump /lang /next /nightly /notes /quit /remove /sections /study /switch /tasks
+    /words""".split())   # anything else starting with "/" is an error, not conversation
+
+# ---------- running commands (the terminal and the web server both use this) ----------
+class CommandResult:
+    """What's left for the caller to do after a command."""
+
+    def __init__(self, leave=False, typed=""):
+        self.leave = leave   # /quit or /exit
+        self.typed = typed   # text typed while waiting for studying: the start of the next line
+
+def handle_input(text):
+    """Act on one line from the user: a command, or else conversation."""
+    if text.startswith("/"):
+        return run_command(text)
+    ui.reply(chat, text)
+    return CommandResult()
+
+def run_command(text):
+    """Run a typed command such as "/words 24"."""
+    command = text.split()[0]
+    arg = text[len(command):]
+    if command not in COMMANDS:
+        ui.error(f"Command not found: {command}. Type /help for the list of commands.")
+        return CommandResult()
+    if command not in ARGUMENT_COMMANDS and text != command:   # e.g. "/books 2"
+        ui.error(f"{command} doesn't take anything after it. Type /help for the list of commands.")
+        return CommandResult()
+    if command in ("/quit", "/exit"):
+        return CommandResult(leave=True)
+    try:
+        return {**PLAIN_COMMANDS, **ARGUMENT_COMMANDS}[command](arg) or CommandResult()
+    except ValueError as e:
+        ui.error(str(e).replace("Ask the user which one, then use its id.", "Use the id, e.g. /switch #2.")
+                 if command == "/switch" else str(e))
+    return CommandResult()
+
+def of_passage(kind, fn, usage):
+    """A command that lists something of a passage: the current one, or a number given."""
+    def run(arg):
+        number = arg.strip().lstrip("#")
+        if number and not number.isdecimal():
+            return ui.error(usage)
+        number = int(number) if number else None
+        ui.result(fn(number), kind, passage=number)
+    return run
+
+def cmd_switch(arg):
+    arg = arg.strip()
+    if not arg:
+        return ui.error("Usage: /switch <book id or title>, e.g. /switch 2 (see /books)")
+    ui.result(start_book(arg), "place")
+
+def cmd_sections(arg):
+    args = arg.split()
+    book = " ".join(a for a in args if a != "all")
+    ui.result(sections(book, "all" in args), "sections", book=book, show_ahead="all" in args)
+
+def cmd_study(arg):
+    arg = arg.strip()
+    if arg.lower() == "off":   # your first keystroke already stopped a running session
+        stop_session()
+        ui.result("Study session is off. Type /study to continue it.", "study")
+    else:
+        ui.result(start_session(arg), "study")
+
+def cmd_jump(arg):
+    global _from_command
+    arg = arg.strip().lstrip("Ss")
+    if not arg.isdigit():
+        return ui.error("Usage: /jump <section number>, e.g. /jump 5 (see /sections)")
+    _from_command = True   # protected study; wait_for_study shows it
+    try:
+        result = go_to(section=int(arg))
+    finally:
+        _from_command = False
+    studying = _pending_study if result.startswith("Moved") else None
+    ui.result(result.replace(f" Studying {studying} now.", "") if studying else result, "place")
+    typed = ""
+    if studying:   # an unstudied section: study it now; typing waits for it
+        typed, _ = ui.wait_for_study(studying)
+    if result.startswith("Moved"):
+        ui.result("Type /next to read from there.", "hint")
+    return CommandResult(typed=typed)
+
+def cmd_remove(arg):
+    title = arg.strip()
+    bid = find_book(title)[0]
+    ui.result(remove_book(title).replace(" Ask the user to confirm.", ""), "remove", book_id=bid)
+    answer = ui.confirm("Delete it?") if title else False
+    if answer:
+        ui.result(remove_book(title, confirmed=True), "removed", book_id=bid)
+    elif answer is not None:
+        ui.result("Kept.")
+
+def cmd_next(arg):
+    n = arg.split()[0] if arg.split() else "1"
+    return next_passages(int(n) if n.isdigit() else 1)
+
+def next_passages(count=1, discuss=True):
+    """Show the next passage(s), study their section if needed, and start the discussion (unless the
+    user typed while waiting, or discuss is False)."""
+    global _from_command
+    _from_command = True   # protected study; wait_for_study shows it
+    try:
+        result = read_next(count)
+    finally:
+        _from_command = False
+    if not result.startswith("["):   # no file, or the end of the book
+        ui.result(f"{NAME}: {result}", "end")
+        return CommandResult()
+    if _pending_study:   # its section isn't studied: do it now
+        typed, any_key = ui.wait_for_study(_pending_study)
+        if any_key:   # you typed while waiting: back to the prompt with your text
+            return CommandResult(typed=typed)
+    if discuss:
+        no_skip = [f for f in TOOLS if f is not read_next]   # so it can't move you ahead
+        ui.reply(chat, NEXT_OPENER, no_skip)
+    return CommandResult()
+
+PLAIN_COMMANDS = {
+    "/help": lambda _: ui.result(HELP, "help"),
+    "/current": lambda _: ui.result(show_current(), "current"),
+    "/books": lambda _: ui.result(list_books(), "books"),
+    "/tasks": lambda _: ui.result(list_tasks(), "tasks"),
+    "/nightly": lambda _: ui.run(condense, True, what=f"{NAME} is thinking"),
+}
+ARGUMENT_COMMANDS = {
+    "/addnote": lambda arg: ui.result(add_note(arg), "notes"),
+    "/delnotes": lambda arg: ui.result(delete_notes(arg), "notes"),
+    "/notes": of_passage("notes", list_notes, "Usage: /notes [passage number], e.g. /notes 24"),
+    "/addwords": lambda arg: add_words(arg),
+    "/findwords": lambda arg: find_words(arg),
+    "/delwords": lambda arg: ui.result(delete_words(arg), "words"),
+    "/words": of_passage("words", list_words, "Usage: /words [passage number], e.g. /words 24"),
+    "/history": of_passage("history", history, "Usage: /history [passage number], e.g. /history 24"),
+    "/delhistory": lambda arg: ui.result(delete_history(arg), "history"),
+    "/switch": cmd_switch, "/sections": cmd_sections, "/study": cmd_study, "/jump": cmd_jump,
+    "/lang": lambda arg: ui.result(set_reply_language(arg.strip()), "language"),
+    "/remove": cmd_remove, "/next": cmd_next,
+}
+
+# ---------- the terminal ----------
+def you(text):
+    """Text you typed, in your color."""
+    return f"{USER_COLOR}{text}\x1b[0m" if USER_COLOR and text else text
+
+def bg_notice(text, hide_prompt=False):
+    """Print a status line. If the prompt is on screen it's redrawn under the line, unless
+    hide_prompt: then it stays hidden until the next keystroke (used while studying)."""
+    global _prompt_hidden
+    if _prompt_hidden:              # the cursor is already on a fresh line under the last notice
+        out = f"[{text}]\n"
+    elif _at_prompt and not _typed:  # replace the empty "You: " line with the notice
+        out = f"\r[{text}]   \n"
+    else:
+        out = f"\r\n[{text}]\n"
+    if _at_prompt and not hide_prompt:
+        out += you("You: ") + f"{you(''.join(_typed))}"
+    _prompt_hidden = _at_prompt and hide_prompt and not _typed
+    print(out, end="", flush=True)
+
+def show_prompt():
+    """Bring the "You:" prompt back if a study notice hid it."""
+    global _prompt_hidden
+    if _prompt_hidden:
+        _prompt_hidden = False
+        print(you("You: ") + f"{you(''.join(_typed))}", end="", flush=True)
+
+def show(text):
+    print(f"\r{' ' * 50}\r\n{text}\n", flush=True)   # clears the "thinking" line first
+
+def with_spinner(fn, *args, what=f"{NAME} is thinking"):
+    """Run fn(*args) while showing how long it is taking."""
+    done = threading.Event()
+
+    def spin():
+        t0 = time.time()
+        while not done.wait(1):
+            print(f"\r{what}... {time.time() - t0:.0f}s   ", end="", flush=True)
+
+    t = threading.Thread(target=spin, daemon=True)
+    t.start()
+    try:
+        return fn(*args)
+    finally:
+        done.set()
+        t.join()
+        print(f"\r{' ' * 70}\r", end="", flush=True)
+
+def stream_reply(fn, *args):
+    """Run fn(*args, on_token=...) showing the timer until the first word, then the words as they come."""
+    done = threading.Event()
+    lock = threading.Lock()
+    state = {"started": False, "lead": True, "held": ""}
+
+    def spin():
+        t0 = time.time()
+        while not done.wait(1):
+            with lock:
+                if not state["started"]:
+                    print(f"\r{NAME} is thinking... {time.time() - t0:.0f}s   ", end="", flush=True)
+
+    def on_token(text):
+        with lock:
+            if state["lead"]:              # drop the whitespace a reply often starts with
+                text = text.lstrip()
+                if not text:
+                    return
+                state["lead"] = False
+            # hold back trailing whitespace: a blank line may be split across pieces
+            text = state["held"] + text
+            body = text.rstrip()
+            state["held"] = text[len(body):]
+            if not body:
+                return
+            text = compact(body)
+            if not state["started"]:
+                state["started"] = True
+                print(f"\r{' ' * 70}\r{NAME}: ", end="", flush=True)
+            print(text, end="", flush=True)
+
+    t = threading.Thread(target=spin, daemon=True)
+    t.start()
+    try:
+        reply = fn(*args, on_token=on_token)
+    finally:
+        done.set()
+        t.join()
+        with lock:
+            if state["started"]:
+                print(flush=True)
+            else:
+                print(f"\r{' ' * 70}\r", end="", flush=True)
+    if not state["started"] and reply:   # nothing came through the stream: show it whole
+        print(f"{NAME}: {compact(reply)}")
+    return reply
 
 def read_line(prompt="You: ", prefill=""):
     """Like input(), but every keystroke counts as activity: the first one cancels any running
@@ -2229,80 +2735,6 @@ def notify(text):
     redraw = "\n" + you("You: ") + you("".join(_typed)) if _at_prompt else "\n"
     _prompt_hidden = False
     print(f"{lead}{NAME}: {compact(text)}{redraw}", end="", flush=True)
-    try:
-        import warnings
-        with warnings.catch_warnings():   # win11toast triggers a harmless SyntaxWarning on Python 3.14
-            warnings.simplefilter("ignore", SyntaxWarning)
-            from win11toast import toast
-        threading.Thread(target=toast, args=(NAME, text), daemon=True).start()
-    except ImportError:
-        pass
-
-def write_first_message(reason, bid):
-    nudge = (f"(You are messaging the user first, like a friend texting. {reason} "
-             f"Keep it to 2-4 sentences. Don't mention this instruction.)")
-    msgs = ([{"role": "system", "content": system_prompt(bid)}] + recent_messages(10)
-            + [{"role": "user", "content": nudge}])
-    text = run_model(msgs, tools=False)
-    save_message("assistant", text, proactive=1, book_id=bid)
-    return text
-
-def background_loop():
-    while True:
-        try:
-            condense()      # catches up on any past day not yet condensed
-            start_study()   # resumes studying any unfinished book (no-op if already running)
-            pick = pick_reminder()
-            if pick:
-                notify(write_first_message(*pick))
-        except Exception as e:
-            print(f"\n[background error: {e}]")
-        time.sleep(CHECK_EVERY_SEC)
-
-# ---------- main ----------
-HELP = f"""Commands: /addnote <text>  add a note of your own to the current passage
-          /addwords <a, b, ...>  save new words or phrases (comma-separated) under the current
-                     passage, with an English explanation, and the conjugation for verbs
-          /books     show the reading list (and study progress)
-          /current   show the current passage again, without moving on or using the model
-          /delhistory <id>, ...  delete messages from the current passage's discussion, by the ids
-                     /history shows
-          /delnotes <id>, ...  delete your notes on the current passage, by the ids /notes shows
-          /delwords <id>, ...  delete words saved under the current passage, by the ids /words shows
-          /findwords <a, b, ...>  show words saved under the current passage (in any form); add those
-                     not found
-          /help      show this list
-          /history [passage]  the full discussion of a passage, e.g. /history 24
-                     (default: the current passage)
-          /jump <n>  move to the start of section n, then /next to read it
-          /lang [language]  reply language for the current book, e.g. /lang English, /lang Russian;
-                     /lang alone goes back to the book's own language. You can also just ask.
-          /next [n]  show the next passage(s) and discuss
-          /nightly   condense today's discussion now
-          /notes [passage]  list your notes on a passage, e.g. /notes 24
-                     (default: the current passage)
-          /quit or /exit  leave the app
-          /remove <id or title>  delete a book and everything about it (asks first)
-          /sections [book] [all]  list a book's sections with a short label each (default: current book)
-          /study [book]  study nonstop until the book is done; your next keystroke ends it.
-                     In chat, after 3 idle minutes, it studies only your current section
-                     (if unstudied). Typing cancels both.
-                     /next and /jump study an unstudied section right away; typing waits for
-                     those (your text is kept), and Ctrl+C cancels them.
-          /switch <id or title>  make another book the current one, without using the model
-          /tasks     show reading tasks
-          /words [passage]  list the words saved under a passage, e.g. /words 24
-                     (default: the current passage)
-Books have ids like #3 (see /books); you can use the id instead of the title anywhere.
-Anything else is a conversation, e.g.
-  "add Middlemarch by George Eliot, the file is middlemarch.pdf"   (bare names are looked up in {BOOKS_DIR})
-  "let's start Middlemarch"   "remind me weekdays at 21:00 to read a chapter"   "jump to chapter 3"
-  "I finished chapter 4 on paper"   "where did Dorothea first mention Casaubon's book?"
-  "check in with me every 2 days, at most once a day"   "quiet after 21:00"   "pause check-ins for a week\""""
-
-COMMANDS = set("""/addnote /addwords /books /current /delhistory /delnotes /delwords /exit /findwords
-    /help /history /jump /lang /next /nightly /notes /quit /remove /sections /study /switch /tasks
-    /words""".split())   # anything else starting with "/" is an error, not conversation
 
 def confirm_command(text):
     """If the whole input is a command's name without the "/", ask whether it's meant as the command.
@@ -2328,7 +2760,6 @@ def wait_for_study(what):
     """After /jump or /next: wait until the section is studied. Typing doesn't cancel it; what
     you type is kept for your next line. Ctrl+C is the escape hatch: it cancels the study.
     Returns (typed text, whether you typed anything)."""
-    global _protect, _target
     try:
         import msvcrt
     except ImportError:
@@ -2342,8 +2773,7 @@ def wait_for_study(what):
             if ch in ("\x00", "\xe0"):   # arrow/function key: a second code, no character
                 msvcrt.getwch()
             elif ch == "\x03":           # Ctrl+C: stop waiting and cancel the study
-                _target, _protect = None, False
-                interrupt_study()
+                cancel_target()
                 print(f"\r{' ' * width}\r[Stopped studying {what}.]")
                 return "".join(typed), True
             elif ch == "\b":
@@ -2364,7 +2794,76 @@ def wait_for_study(what):
     print(f"\r{' ' * width}\r", end="", flush=True)
     return "".join(typed), any_key
 
+class Terminal(Output):
+    """Prints everything."""
+
+    def result(self, text, kind="", **data):
+        print(text)
+
+    def error(self, text):
+        print(text)
+
+    def passages(self, items):
+        show("\n\n".join(f"[{p['head']}]\n{compact(p['text'])}" for p in items))   # a blank line only
+                                                                                    # between passages
+    def show(self, text):
+        show(text)
+
+    def notice(self, text, hide_prompt=False):
+        bg_notice(text, hide_prompt)
+
+    def idle(self):
+        show_prompt()
+
+    def failed(self, what, error):
+        print(f"\n[{what} error: {error}]")
+
+    def message(self, text, book_id=None):
+        notify(text)
+        windows_toast(text)
+
+    def condensed(self, count, day, title):
+        print(f"[condensed {count} messages from {day} for {title}]")
+
+    def word(self, event, **d):
+        if event == "exists":
+            print(f"Already saved: {d['word']} (see /words)")
+        elif event == "saving":
+            print(f"[{d['head']}]")
+        elif event in ("explained", "found"):
+            print(format_word(d["id"], d["word"], d["notes"]), flush=True)
+        elif event == "failed":
+            print(f"- {d['word']}: couldn't explain it ({d['error']})")
+        elif event == "stopped":
+            print("[Stopped.]")
+        elif event == "adding":
+            print(f"{d['word']}: not found under passage {d['passage'] + 1}, adding it.")
+        elif event == "done":
+            left = d["total"] - d["explained"]
+            print(f"Saved {d['total']} under passage {d['passage'] + 1}."
+                  + (f" {left} not explained yet: add again with /addwords to retry." if left else ""))
+
+    def run(self, fn, *args, what):
+        return with_spinner(fn, *args, what=what)
+
+    def reply(self, fn, *args):
+        return stream_reply(fn, *args)
+
+    def wait_for_study(self, what):
+        return wait_for_study(what)
+
+    def confirm(self, question):
+        return input(f"{question} [y/N] ").strip().lower() == "y"
+
+ui = Terminal()   # for the terminal and the nightly job; the server sets its own
+
 if __name__ == "__main__":
+    if os.name == "nt":
+        os.system("")   # turns on color codes in older Windows consoles
+    try:
+        acquire_lock("the nightly job" if sys.argv[1:] == ["nightly"] else "the terminal version")
+    except AlreadyRunning as e:
+        sys.exit(str(e))
     mark_back_matter()   # also flags back matter in books imported before this existed
     relabel_in_book_language()   # Russian books studied earlier get Russian labels (from notes)
     if sys.argv[1:] == ["nightly"]:
@@ -2373,7 +2872,7 @@ if __name__ == "__main__":
     BOOKS_DIR.mkdir(exist_ok=True)
     threading.Thread(target=background_loop, daemon=True).start()
     print(f"Reading with {NAME}. /help for commands.")
-    prefill = ""   # a key pressed to skip /next's study starts the next line
+    prefill = ""   # what was typed while waiting for studying starts the next line
     while True:
         try:
             text = read_line(you("You: "), prefill).strip()
@@ -2387,158 +2886,7 @@ if __name__ == "__main__":
         text = confirm_command(text)
         if text is None:
             continue
-        if text.startswith("/") and text.split()[0] not in COMMANDS:
-            print(f"Command not found: {text.split()[0]}. Type /help for the list of commands.")
-            continue
-        if text in ("/quit", "/exit"):
+        done = handle_input(text)
+        if done.leave:
             break
-        if text == "/help":
-            print(HELP)
-        elif text == "/current":
-            try:
-                print(show_current())
-            except ValueError as e:
-                print(e)
-        elif text.split()[0] == "/addnote":
-            try:
-                print(add_note(text[len("/addnote"):]))
-            except ValueError as e:
-                print(e)
-        elif text.split()[0] == "/delnotes":
-            try:
-                print(delete_notes(text[len("/delnotes"):]))
-            except ValueError as e:
-                print(e)
-        elif text.split()[0] == "/notes":
-            arg = text[len("/notes"):].strip().lstrip("#")
-            if arg and not arg.isdecimal():
-                print("Usage: /notes [passage number], e.g. /notes 24")
-            else:
-                try:
-                    print(list_notes(int(arg) if arg else None))
-                except ValueError as e:
-                    print(e)
-        elif text.split()[0] == "/addwords":
-            try:
-                add_words(text[len("/addwords"):])
-            except ValueError as e:
-                print(e)
-        elif text.split()[0] == "/delhistory":
-            try:
-                print(delete_history(text[len("/delhistory"):]))
-            except ValueError as e:
-                print(e)
-        elif text.split()[0] == "/delwords":
-            try:
-                print(delete_words(text[len("/delwords"):]))
-            except ValueError as e:
-                print(e)
-        elif text.split()[0] == "/findwords":
-            try:
-                find_words(text[len("/findwords"):])
-            except ValueError as e:
-                print(e)
-        elif text.split()[0] == "/words":
-            arg = text[len("/words"):].strip().lstrip("#")
-            if arg and not arg.isdecimal():
-                print("Usage: /words [passage number], e.g. /words 24")
-            else:
-                try:
-                    print(list_words(int(arg) if arg else None))
-                except ValueError as e:
-                    print(e)
-        elif text.split()[0] == "/switch":
-            arg = text[len("/switch"):].strip()
-            try:
-                print(start_book(arg) if arg else "Usage: /switch <book id or title>, e.g. /switch 2 (see /books)")
-            except ValueError as e:
-                print(str(e).replace("Ask the user which one, then use its id.", "Use the id, e.g. /switch #2."))
-        elif text == "/books":
-            print(list_books())
-        elif text.startswith("/sections"):
-            args = text.split()[1:]
-            show_all = "all" in args
-            book = " ".join(a for a in args if a != "all")
-            try:
-                print(sections(book, show_all))
-            except ValueError as e:
-                print(e)
-        elif text.split()[0] == "/study":
-            arg = text[len("/study"):].strip()
-            try:
-                if arg.lower() == "off":   # your first keystroke already stopped a running session
-                    stop_session()
-                    print("Study session is off. Type /study to continue it.")
-                else:
-                    print(start_session(arg))
-            except ValueError as e:
-                print(e)
-        elif text.startswith("/jump"):
-            arg = text[len("/jump"):].strip().lstrip("Ss")
-            if not arg.isdigit():
-                print("Usage: /jump <section number>, e.g. /jump 5 (see /sections)")
-                continue
-            try:
-                _from_command = True   # protected study; the wait line below shows it
-                try:
-                    result = go_to(section=int(arg))
-                finally:
-                    _from_command = False
-                print(result.replace(f" Studying {_pending_study} now.", "") if _pending_study
-                      else result)
-                if _pending_study:   # an unstudied section: study it now; typing waits for it
-                    prefill, _ = wait_for_study(_pending_study)
-                if result.startswith("Moved"):
-                    print("Type /next to read from there.")
-            except ValueError as e:
-                print(e)
-        elif text == "/tasks":
-            print(list_tasks())
-        elif text == "/history" or text.startswith("/history "):
-            arg = text[len("/history"):].strip().lstrip("#")
-            if arg and not arg.isdecimal():
-                print("Usage: /history [passage number], e.g. /history 24")
-            else:
-                try:
-                    print(history(int(arg) if arg else None))
-                except ValueError as e:
-                    print(e)
-        elif text == "/lang" or text.startswith("/lang "):
-            try:
-                print(set_reply_language(text[len("/lang"):].strip()))
-            except ValueError as e:
-                print(e)
-        elif text == "/nightly":
-            with_spinner(condense, True)
-        elif text.startswith("/remove"):
-            title = text[len("/remove"):].strip()
-            try:
-                print(remove_book(title).replace(" Ask the user to confirm.", ""))
-                if title and input("Delete it? [y/N] ").strip().lower() == "y":
-                    print(remove_book(title, confirmed=True))
-                else:
-                    print("Kept.")
-            except ValueError as e:
-                print(e)
-        elif text.startswith("/next"):
-            n = text.split()[1] if len(text.split()) > 1 else "1"
-            _from_command = True   # protected study; the wait line below shows it
-            try:
-                result = read_next(int(n) if n.isdigit() else 1)
-            finally:
-                _from_command = False
-            if result.startswith("[") and _pending_study:   # its section isn't studied: do it now
-                typed, any_key = wait_for_study(_pending_study)
-                if any_key:   # you typed while waiting: back to the prompt with your text
-                    prefill = typed
-                    continue
-            if result.startswith("["):
-                no_skip = [f for f in TOOLS if f is not read_next]   # so it can't move you ahead
-                opener = NEXT_OPENER
-                stream_reply(chat, opener, no_skip)
-            else:
-                print(f"{NAME}: {result}")
-        elif text.startswith("/"):   # a known command that takes nothing after it, e.g. "/books 2"
-            print(f"{text.split()[0]} doesn't take anything after it. Type /help for the list of commands.")
-        else:
-            stream_reply(chat, text)
+        prefill = done.typed

@@ -1,0 +1,334 @@
+"""What the copied engine can do that the original can't."""
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from conftest import ROOT
+
+
+@pytest.fixture
+def ui(bb):
+    """An output object that records what it's told, like the server's will."""
+    class Recorder(bb.Output):
+        def __init__(self):
+            self.log, self.answer, self.typed = [], False, ("", False)
+
+        def result(self, text, kind="", **data):
+            self.log.append(("result", kind, text, data))
+
+        def error(self, text):
+            self.log.append(("error", text))
+
+        def passages(self, items):
+            self.log.append(("passages", [p["idx"] for p in items]))
+
+        def word(self, event, **data):
+            self.log.append(("word", event, data))
+
+        def confirm(self, question):
+            return self.answer
+
+        def wait_for_study(self, what):
+            self.log.append(("wait", what))
+            return self.typed
+
+    bb.ui = Recorder()
+    return bb.ui
+
+
+def dump(bb):
+    return list(bb.db.iterdump())
+
+
+def stop_when(token, condition, box):
+    """Stop the job from another thread once condition() holds, as the server will."""
+    def run():
+        end = time.time() + 10
+        while not condition() and time.time() < end:
+            time.sleep(0.02)
+        time.sleep(0.2)
+        box["at"] = time.time()
+        token.stop()
+    threading.Thread(target=run, daemon=True).start()
+
+
+# ---------- stopping ----------
+def test_stop_before_the_first_word(bb, fake):
+    fake.delay = 30   # the model is "reading the prompt"
+    before, token, box = dump(bb), bb.CancelToken(), {}
+    stop_when(token, lambda: fake.requests, box)
+    with bb.cancellable(token), pytest.raises(bb.Stopped) as e:
+        bb.chat("hello", on_token=lambda t: None)
+    assert time.time() - box["at"] < 2
+    assert e.value.partial == "" and dump(bb) == before   # the message is gone again
+    assert fake.disconnected.wait(2)   # Ollama sees the connection close, and stops
+    assert not bb._chat_busy
+
+
+def test_stop_in_the_middle_of_a_reply(bb, fake):
+    fake.hang_after = 3
+    token, box, seen = bb.CancelToken(), {}, []
+    stop_when(token, lambda: len(seen) == 3, box)
+    with bb.cancellable(token), pytest.raises(bb.Stopped) as e:
+        bb.chat("hello", on_token=seen.append)
+    assert time.time() - box["at"] < 2
+    assert e.value.partial == "Reply to a"
+    assert fake.disconnected.wait(2)
+    last = bb.history_data(1, 2)[-2:]
+    assert [(m["role"], m["text"]) for m in last] == [
+        ("user", "hello"), ("assistant", "Reply to a\n\n(stopped)")]
+
+
+def test_stop_without_streaming(bb, fake):
+    fake.delay = 30
+    before, token, box = dump(bb), bb.CancelToken(), {}
+    stop_when(token, lambda: fake.requests, box)
+    with bb.cancellable(token), pytest.raises(bb.Stopped):
+        bb.chat("hello")
+    assert time.time() - box["at"] < 2 and dump(bb) == before
+
+
+def test_stop_while_a_tool_is_using_the_model(bb, fake):
+    """Stopping isn't reported to the model as a failed tool; what tools did already stays done."""
+    fake.study_delay = 30
+    token, box, tools = bb.CancelToken(), {}, []
+    stop_when(token, lambda: any("study notes in English" in r[1]["messages"][-1]["content"]
+                                 for r in fake.requests), box)
+    with bb.cancellable(token), pytest.raises(bb.Stopped):
+        bb.chat('TOOL section_notes {"section": 3}', on_token=lambda t: None,
+                on_tool=lambda *a: tools.append(a))
+    assert time.time() - box["at"] < 2
+    assert tools == [] and len(fake.requests) == 2
+
+
+def test_stop_explaining_words(bb, fake, ui):
+    fake.delay = 30
+    token, box = bb.CancelToken(), {}
+    stop_when(token, lambda: fake.requests, box)
+    with bb.cancellable(token):
+        bb.add_words("glow, shine")
+    assert time.time() - box["at"] < 2
+    assert [x[1] for x in ui.log] == ["saving", "explaining", "stopped", "done"]
+    assert [(w["word"], w["notes"]) for w in bb.words_data(1, 2)][-2:] == [("glow", None), ("shine", None)]
+    assert not bb._chat_busy
+
+
+def test_stopped_already(bb, fake):
+    token = bb.CancelToken()
+    token.stop()
+    with bb.cancellable(token), pytest.raises(bb.Stopped):
+        bb.ask("hello")
+    assert fake.requests == []
+
+
+def test_a_token_only_affects_its_own_thread(bb, fake):
+    token = bb.CancelToken()
+    token.stop()
+    got = []
+    with bb.cancellable(token):
+        t = threading.Thread(target=lambda: got.append(bb.ask("hello")))
+        t.start()
+        t.join()
+    assert got and bb.ask("hello") == got[0]   # nor later requests of this one
+
+
+def test_a_failing_model_is_not_a_stop(bb, fake):
+    fake.fail = True
+    with bb.cancellable(bb.CancelToken()), pytest.raises(Exception, match="fake failure"):
+        bb.chat("hello", on_token=lambda t: None)
+
+
+def test_cancellable_requests_are_the_same_requests(bb, fake):
+    for stream in (False, True):
+        kw = {"on_token": lambda t: None} if stream else {}
+        fake.requests.clear()
+        bb.now = lambda: "2026-01-01 00:00"
+        msgs = [{"role": "user", "content": "hi"}]
+        bb.run_model(list(msgs), **kw)
+        with bb.cancellable(bb.CancelToken()):
+            bb.run_model(list(msgs), **kw)
+        assert fake.requests[0] == fake.requests[1]
+
+
+# ---------- tools, output, commands ----------
+def test_on_tool(bb, fake, ui):
+    calls = []
+    bb.chat('TOOL go_to {"passage": 2}', on_tool=lambda *a: calls.append(a))
+    assert calls == [("go_to", {"passage": 2}, "Moved to passage 2 in #1 'The Lamp'.")]
+
+
+def test_importing_the_engine_prints_nothing_and_takes_no_lock(tmp_path):
+    env = {**os.environ, "BOOK_BUDDY_DB": str(tmp_path / "x.db")}
+    p = subprocess.run([sys.executable, "-c", "import book_buddy"], cwd=ROOT, env=env, capture_output=True)
+    assert (p.returncode, p.stdout, p.stderr) == (0, b"", b"")
+    assert (tmp_path / "x.db").exists() and not (tmp_path / "x.lock").exists()
+
+
+def test_nothing_is_printed_with_another_output(bb, fake, ui, capsys):
+    bb.study_now = lambda *a, **k: None   # (no background thread in this test)
+    for line in ("/books", "/words", "/words x", "/nope", "/books 2", "/addwords glow", "/findwords glow",
+                 "/history", "/next", "/sections", "/lang", "/nightly", "/help", "/study 3", "hello"):
+        bb.handle_input(line)
+    assert capsys.readouterr().out == ""
+    kinds = [x[1] for x in ui.log if x[0] == "result"]
+    assert kinds == ["books", "words", "history", "sections", "language", "help", "study"]
+    assert ("passages", [3]) in ui.log
+    assert [x[1] for x in ui.log if x[0] == "word"] == ["saving", "explaining", "explained", "done", "found"]
+
+
+def test_next_with_and_without_discussing(bb, fake, ui):
+    bb.study_now = lambda *a, **k: None
+    bb.next_passages(2, discuss=False)
+    assert ui.log == [("passages", [3, 4])] and fake.requests == []
+    assert bb.current_passage(1) == 4
+    bb.next_passages()
+    body = fake.requests[0][1]
+    assert body["messages"][-1]["content"] == bb.NEXT_OPENER
+    assert "read_next" not in [t["function"]["name"] for t in body["tools"]]
+
+
+def test_next_waits_for_study_and_skips_the_opener_if_you_typed(bb, fake, ui):
+    bb.start_study = lambda: None
+    ui.typed = ("hi", True)
+    assert bb.run_command("/next").typed == "hi"
+    assert ui.log[-1][0] == "wait" and fake.requests == []
+
+
+def test_next_without_a_current_book(bb, fake, ui):
+    bb.set_setting("current_book", "")
+    bb.run_command("/next")
+    assert ui.log[0][0] == "error" and "No current book" in ui.log[0][1]
+
+
+def test_remove_asks(bb, ui):
+    for ui.answer, kept in ((False, True), (None, True), (True, False)):
+        bb.run_command("/remove 3")
+        assert bool(bb.q("SELECT 1 FROM books WHERE id=3")) == kept
+
+
+def test_every_command_has_a_handler(bb):
+    assert bb.COMMANDS == {*bb.PLAIN_COMMANDS, *bb.ARGUMENT_COMMANDS, "/quit", "/exit"}
+
+
+# ---------- data ----------
+def test_data(bb):
+    books = bb.books_data()
+    assert [b["id"] for b in books] == [1, 2, 3] and books[0]["current"] and books[0]["studied"] == 2
+    secs = bb.sections_data(1)
+    assert [s["state"] for s in secs] == ["studied", "studied", "unstudied", "unstudied", "back_matter"]
+    assert [s["here"] for s in secs] == [False, False, True, False, False]
+    assert secs[1]["part"] == "Part I" and secs[1]["discussed"] == 5
+    p = bb.passage_data(1, 2)
+    assert (p["section"], p["total"]) == (1, 7) and "\n\n" in p["text"]
+    assert bb.passage_data(1, 99) is None and bb.passage_data(9, 0) is None
+    assert bb.sections_data(3) == [] and bb.chapters_data(3) == []
+    assert [m["text"] for m in bb.history_data(1, 2)][2] == "(read the next passage)"
+    assert bb.history_data(1, 2)[-1]["proactive"]
+    assert bb.tasks_data()[0]["goal"] == "a chapter"
+    assert bb.book_counts(1)["passages"] == 7
+
+
+def test_hidden_labels_are_left_out_of_the_data(bb):
+    bb.SPOILER_SAFE = True
+    bb.q("UPDATE sections SET notes='N', label='Twist' WHERE book_id=1 AND idx=3")
+    assert bb.sections_data(1)[3]["state"] == "hidden" and bb.sections_data(1)[3]["label"] is None
+    assert bb.sections_data(1, show_ahead=True)[3]["label"] == "Twist"
+
+
+def test_looking_at_data_changes_nothing_and_never_calls_the_model(bb, fake):
+    before, prompt = dump(bb), bb.system_prompt()
+    before = dump(bb)   # (the prompt itself may record the book's language)
+    for bid in (1, 2, 3):
+        bb.sections_data(bid), bb.chapters_data(bid), bb.book_counts(bid)
+        for idx in range(8):
+            bb.passage_data(bid, idx), bb.words_data(bid, idx), bb.notes_data(bid, idx), bb.history_data(bid, idx)
+    bb.books_data(), bb.tasks_data()
+    assert dump(bb) == before and fake.requests == []
+    assert bb.system_prompt().replace(bb.now(), "") == prompt.replace(bb.now(), "")
+
+
+def test_deleting_only_from_the_passage_given(bb):
+    assert bb.delete_word(1, 3, 1) is None and bb.delete_note(1, 3, 1) is None
+    assert bb.delete_message(1, 3, 3) is None and bb.delete_message(2, 2, 3) is None
+    assert bb.delete_word(1, 2, 1)["word"] == "lit"
+    assert bb.delete_note(1, 2, 1)["text"] == "My note"
+    assert bb.delete_message(1, 2, 3)["role"] == "user"
+
+
+def test_new_ids_dont_come_from_another_thread(bb):
+    """Adding books and tasks from many threads: each is told its own id."""
+    got = {}
+
+    def add(i):
+        got[i] = bb.add_book(f"Book {i}")
+
+    threads = [threading.Thread(target=add, args=(i,)) for i in range(30)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    for i, text in got.items():
+        bid = bb.q("SELECT id FROM books WHERE title=?", (f"Book {i}",))[0][0]
+        assert text.startswith(f"Added #{bid} ")
+
+
+# ---------- one process at a time ----------
+TAKE = ("import book_buddy as b, sys, time\n"
+        "try: b.acquire_lock('the other one')\n"
+        "except b.AlreadyRunning as e: sys.exit(str(e))\n"
+        "print('got it', flush=True)\n")
+
+
+def take(db, more=""):
+    return subprocess.Popen([sys.executable, "-c", TAKE + more], cwd=ROOT, text=True,
+                            env={**os.environ, "BOOK_BUDDY_DB": str(db)},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def test_lock(bb, tmp_path):
+    bb.acquire_lock("the server")
+    bb.acquire_lock("the server")   # again in the same process: fine
+    out, err = take(bb.DB_PATH).communicate(timeout=30)
+    assert out == "" and "already running (the server, process" in err
+    out, _ = take(tmp_path / "another.db").communicate(timeout=30)
+    assert out == "got it\n"        # a different database isn't affected
+    bb.release_lock()
+    out, _ = take(bb.DB_PATH).communicate(timeout=30)
+    assert out == "got it\n"
+
+
+def test_lock_is_freed_after_a_crash(bb):
+    p = take(bb.DB_PATH, "time.sleep(60)")
+    assert p.stdout.readline() == "got it\n"
+    with pytest.raises(bb.AlreadyRunning, match="the other one") as e:
+        bb.acquire_lock("the server")
+    # (p may only be a virtual environment's launcher; kill the process that holds the lock)
+    os.kill(int(re.search(r"process (\d+)", str(e.value))[1]), signal.SIGTERM)
+    p.wait(10)
+    bb.acquire_lock("the server")
+    bb.release_lock()
+
+
+@pytest.mark.parametrize("args", [[], ["nightly"]])
+def test_terminal_and_nightly_refuse_to_start_twice(bb, args):
+    bb.acquire_lock("the server")
+    try:
+        p = subprocess.run([sys.executable, "book_buddy.py", *args], cwd=ROOT, text=True, capture_output=True,
+                           env={**os.environ, "BOOK_BUDDY_DB": str(bb.DB_PATH)}, timeout=30,
+                           stdin=subprocess.DEVNULL)
+    finally:
+        bb.release_lock()
+    assert p.returncode == 1 and p.stdout == "" and "already running (the server" in p.stderr
+    assert "Traceback" not in p.stderr
+
+
+def test_the_database_setting(bb):
+    bb.q("INSERT INTO books(title) VALUES ('Only in the test database')")
+    db = sqlite3.connect(os.environ["BOOK_BUDDY_DB"])
+    assert db.execute("SELECT COUNT(*) FROM books WHERE title LIKE 'Only in%'").fetchone() == (1,)
+    db.close()

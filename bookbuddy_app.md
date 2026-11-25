@@ -1,6 +1,6 @@
 # Book Buddy Web App: Plan
 
-This is the plan for turning Book Buddy into a web app. The left side shows the passage you're reading; the right side is where you run commands and talk to Page. A local Python server does the work, reusing copies of [book_buddy.py](../ollama/book_buddy.py) and its SQLite database. The current features are described in [book_buddy.md](../ollama/book_buddy.md). No code has been written yet.
+This is the plan for turning Book Buddy into a web app. The left side shows the passage you're reading; the right side is where you run commands and talk to Page. A local Python server does the work, reusing copies of [book_buddy.py](../ollama/book_buddy.py) and its SQLite database. The current features are described in [book_buddy.md](../ollama/book_buddy.md). Phases 0 and 1 are done; the server and the web UI haven't been started.
 
 ## Contents
 
@@ -419,7 +419,7 @@ The server imports `book_buddy` as a module. Most of it works as it is: storage,
 
 **Rule for this refactor:** text returned by the model's tools, and `system_prompt` itself, must come out identical before and after. The prompt includes `list_books()`, so formatting changes would reach the model. Two intended changes are made separately in Phase 2, after this comparison: adding the current passage to the prompt ([decision 1](#decisions)), and making Next go to the passage after the current one ([decision 7](#decisions)).
 
-The edits are made to the copy in `bookbuddy/`; the original in `ollama/` stays untouched as the reference. `bookbuddy/` isn't under Git. Before Phase 1, run `git init` there (ignoring the database and `books`), so the refactor can be undone.
+The edits are made to the copy in `bookbuddy/`; the original in `ollama/` stays untouched as the reference. `bookbuddy/` is a Git repository (ignoring the database and `books`); its first commit has the unmodified engine, so the refactor can be undone.
 
 ### API
 
@@ -552,9 +552,9 @@ There's no login, so the server must not be reachable by others:
 ### Phase 1: Prepare the engine
 
 - Copy the files listed in [Folder layout](#folder-layout), then make the changes in [Reusing book_buddy.py](#reusing-book_buddypy).
-- Add the process lock and the database path setting.
+- Add the process lock and the database path setting (`BOOK_BUDDY_DB`).
 
-**Done when:** the copied terminal version behaves like the original, and the prompt and tool text are identical.
+**Done when:** the copied terminal version behaves like the original, and the prompt and tool text are identical. (Done; checked by `uv run pytest`.)
 
 ### Phase 2: Read and talk
 
