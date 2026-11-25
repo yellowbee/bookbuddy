@@ -1,5 +1,8 @@
 """The copied engine must behave like the original in ollama/: same terminal output, same requests
-to the model (prompts, tools and tool results included), same data saved."""
+to the model (prompts, tools and tool results included), same data saved.
+
+The plan's two intended changes are first made to a copy of the original (see reference): Page always
+sees the current passage, and Next goes to the passage after it."""
 import importlib.util
 import json
 import os
@@ -18,6 +21,44 @@ from fake_ollama import FakeOllama
 pytestmark = pytest.mark.skipif(not ORIGINAL.exists(), reason="the original engine isn't there")
 REAL_DB = ROOT / "book_buddy.db"
 BOOK = "Chapter 1\n\n" + "\n\n".join(f"Sentence {i} about the sea and the lamp. " * 5 for i in range(40))
+
+
+def reference(folder):
+    """The original engine with the two intended changes, and nothing else."""
+    s = ORIGINAL.read_text("utf-8")
+
+    def sub(old, new):
+        nonlocal s
+        assert s.count(old) == 1, old
+        s = s.replace(old, new)
+
+    sub('''    pos = q("SELECT pos FROM books WHERE id=?", (bid,))[0][0]
+    rows = q("SELECT idx, chapter, text FROM passages WHERE book_id=? AND idx>=?''',
+        '''    pos = q("SELECT pos FROM books WHERE id=?", (bid,))[0][0]
+    if get_setting(f"cur_passage_{bid}"):
+        pos = current_passage(bid) + 1
+    rows = q("SELECT idx, chapter, text FROM passages WHERE book_id=? AND idx>=?''')
+    sub('''    set_setting(f"cur_passage_{bid}", idx)
+    sec = q(''', '''    set_setting(f"cur_passage_{bid}", idx)
+    total = q("SELECT COUNT(*) FROM passages WHERE book_id=?", (bid,))[0][0]
+    for ch, t in q("SELECT chapter, text FROM passages WHERE book_id=? AND idx=?", (bid, idx)):
+        show(f"[{passage_title(bid, name, idx, ch, total)}]\\n{compact(t)}")
+    sec = q(''')
+    sub('''        lang = reply_language(bid)
+        if lang != "English" or''', '''        here = current_passage(bid)
+        if here is not None and not any(i == here for i, _, _ in recent):
+            ch, t = q("SELECT chapter, text FROM passages WHERE book_id=? AND idx=?", (bid, here))[0]
+            parts.append("The passage the user is on now (it's on their screen):\\n"
+                         f"[{ch} · passage {here + 1}]\\n{t}")
+        lang = reply_language(bid)
+        if lang != "English" or''')
+    sub("Type /next to read from there.", "Type /next to read on.")
+    sub("move to the start of section n, then /next to read it",
+        "move to the start of section n and show it; /next then reads on")
+    path = folder / "reference.py"
+    path.write_text(s, "utf-8", newline="")
+    return path
+
 
 COMMANDS = """/help
 /current
@@ -195,7 +236,7 @@ def test_terminal(name, which, databases, tmp_path):
     if not source.exists():
         pytest.skip("no development database")
     sc = SCENARIOS[name]
-    old = play(ORIGINAL, tmp_path / "old", source, sc)
+    old = play(reference(tmp_path), tmp_path / "old", source, sc)
     new = play(ROOT / "book_buddy.py", tmp_path / "new", source, sc)
     if which == "small":   # the scenario must really run through, not crash the same way twice
         assert old["code"] == 0, old["stderr"]
@@ -227,7 +268,7 @@ def test_prompt_tools_and_lists(which, databases, tmp_path):
     if not (databases / f"{which}.db").exists():
         pytest.skip("no development database")
     mods = []
-    for side, script in (("old", ORIGINAL), ("new", ROOT / "book_buddy.py")):
+    for side, script in (("old", reference(tmp_path)), ("new", ROOT / "book_buddy.py")):
         d = tmp_path / side
         d.mkdir()
         shutil.copy(script, d / "book_buddy.py")

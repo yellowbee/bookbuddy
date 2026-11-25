@@ -332,3 +332,99 @@ def test_the_database_setting(bb):
     db = sqlite3.connect(os.environ["BOOK_BUDDY_DB"])
     assert db.execute("SELECT COUNT(*) FROM books WHERE title LIKE 'Only in%'").fetchone() == (1,)
     db.close()
+
+
+# ---------- the current passage (decisions 1 and 7) ----------
+def place(bb, n, bid=1):
+    """How often passage n (0-based) is in the prompt."""
+    return bb.system_prompt().count(bb.passage_data(bid, n)["text"])
+
+
+def test_the_current_passage_is_in_the_prompt_exactly_once(bb, ui):
+    bb.study_now = lambda *a, **k: None
+    assert place(bb, 2) == 1
+    for move in (lambda: bb.run_command("/jump 4"), lambda: bb.go_to(passage=1), lambda: bb.go_to(passage=7),
+                 lambda: bb.go_to(chapter="Chapter 1"), lambda: bb.go_to(passage=4), bb.read_next,
+                 lambda: bb.read_next(2)):
+        move()
+        assert place(bb, bb.current_passage(1)) == 1
+
+
+def test_next_follows_the_current_passage(bb, ui):
+    bb.study_now = lambda *a, **k: None
+    bb.run_command("/jump 3")
+    assert ui.log[0] == ("passages", [3])   # shown
+    bb.next_passages(discuss=False)
+    assert ui.log[-1] == ("passages", [4])
+    bb.go_to(passage=7)   # the last one
+    bb.next_passages(discuss=False)
+    assert ui.log[-1][1] == "end" and bb.current_passage(1) == 6
+
+
+def test_next_starts_a_new_book_at_its_first_passage(bb, ui):
+    bb.study_now = lambda *a, **k: None
+    bb.run_command("/switch 2")
+    bb.next_passages(2, discuss=False)
+    assert ui.log[-1] == ("passages", [0, 1])
+    assert bb.next_passage(2) == 2
+
+
+def test_messages_without_a_passage(bb):
+    bb.set_setting("current_book", 3)
+    bb.save_message("user", "about the paper book")
+    bb.set_setting("current_book", "")
+    bb.save_message("user", "about nothing yet")
+    assert [m["text"] for m in bb.history_data(3, None)] == ["about the paper book"]
+    assert [m["text"] for m in bb.history_data(None, None)] == ["about nothing yet"]
+
+
+def test_cancelling_a_study_that_is_just_about_to_start(bb, fake, ui):
+    """The target is picked, but its request hasn't begun: the cancel must not get lost."""
+    picked, cancelled, real = threading.Event(), threading.Event(), bb.next_step
+
+    def next_step():
+        pick = real()
+        if pick and pick[2]:
+            picked.set()
+            cancelled.wait(5)
+        return pick
+
+    bb.next_step = next_step
+    fake.study_delay = 30
+    bb.study_now(1, 2, protect=True)
+    assert picked.wait(5)
+    bb.cancel_target()
+    cancelled.set()
+    assert bb._target_done.wait(3)
+    time.sleep(0.3)
+    assert not bb.study_busy.is_set() and fake.requests == []
+    bb.next_step, fake.study_delay = real, 0
+    bb.study_now(1, 2, protect=True)   # and studying it later works
+    assert bb._target_done.wait(5) and bb.sections_data(1)[2]["state"] == "studied"
+
+
+@pytest.mark.parametrize("delay", [0, 0.001, 0.003, 0.01, 0.03, 0.1])
+def test_stopping_at_any_moment(bb, fake, delay):
+    """Also while the connection is being made, when closing it wouldn't do anything."""
+    fake.delay = 20
+    for _ in range(5):
+        token = bb.CancelToken()
+        threading.Timer(delay, token.stop).start()
+        t = time.time()
+        with bb.cancellable(token), pytest.raises(bb.Stopped):
+            bb.ask("hello")
+        assert time.time() - t < 3
+
+
+@pytest.mark.parametrize("delay", [0, 0.001, 0.003, 0.01, 0.03, 0.1])
+def test_cancelling_study_at_any_moment(bb, fake, ui, delay):
+    fake.study_delay = 20
+    for _ in range(5):
+        bb.study_now(1, 2, protect=True)
+        time.sleep(delay)
+        bb.cancel_target()
+        end = time.time() + 3
+        time.sleep(0.15)
+        while bb.study_busy.is_set():
+            assert time.time() < end
+            time.sleep(0.02)

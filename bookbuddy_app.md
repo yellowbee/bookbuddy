@@ -1,6 +1,6 @@
 # Book Buddy Web App: Plan
 
-This is the plan for turning Book Buddy into a web app. The left side shows the passage you're reading; the right side is where you run commands and talk to Page. A local Python server does the work, reusing copies of [book_buddy.py](../ollama/book_buddy.py) and its SQLite database. The current features are described in [book_buddy.md](../ollama/book_buddy.md). Phases 0 and 1 are done; the server and the web UI haven't been started.
+This is the plan for turning Book Buddy into a web app. The left side shows the passage you're reading; the right side is where you run commands and talk to Page. A local Python server does the work, reusing copies of [book_buddy.py](../ollama/book_buddy.py) and its SQLite database. The current features are described in [book_buddy.md](../ollama/book_buddy.md). Phases 0 and 1 are done, and Phase 2 is built and waiting for a real reading session.
 
 ## Contents
 
@@ -53,6 +53,15 @@ This is the plan for turning Book Buddy into a web app. The left side shows the 
 7. [Testing](#testing)
 8. [Risks](#risks)
 9. [Decisions](#decisions)
+10. [Interaction with LLM models](#interaction-with-llm-models)
+    - [Messages to Page](#messages-to-page)
+       - [System prompt](#system-prompt)
+       - [Tool descriptions](#tool-descriptions)
+       - [Recent messages](#recent-messages)
+    - [Where the current passage appears](#where-the-current-passage-appears)
+    - [What is never included](#what-is-never-included)
+    - [Other model requests](#other-model-requests)
+    - [Known limits](#known-limits)
 
 ---
 
@@ -562,7 +571,22 @@ There's no login, so the server must not be reachable by others:
 - UI with both work areas, streaming replies, browsing, Set current, and switching books.
 - Add the current passage to the prompt when it isn't already there, and make Next follow the current passage.
 
-**Done when:** you can do a full reading session in the browser.
+**Done when:** you can do a full reading session in the browser. (Built and tested; waiting for your own session.)
+
+To run it, from `bookbuddy/`:
+
+1. Build the UI (once, and after changes to it): `cd web`, `npm install`, `npm run build`, `cd ..`
+2. Start the server: `uv run python -m server`
+3. Open http://localhost:8377
+
+To try the UI without the model or your data: `uv run python tests/serve_fake.py`, then open http://localhost:8399. The tests are `uv run pytest`, and in `web/`, `npm test` and `npm run e2e` (after a build).
+
+How Phase 2 settled some details:
+
+- **A book you haven't started:** its first passage shows as your place, and the button says **Start reading**. It shows that first passage again with a discussion, so nothing is skipped.
+- **`/jump` and Page moving you** now show the passage, in the terminal too, because Next continues after it.
+- **If the model fails before any word appears**, your message comes back to the message box, as with Stop.
+- **Not active yet:** Sections, Library, Tasks, Study book and Help in the header. Words, notes and history are shown but can't be changed. Of the typed commands, `/next`, `/jump`, `/switch`, `/books`, `/sections` and `/tasks` work. Check-ins, importing from the UI and idle studying at startup come with Phase 4.
 
 ### Phase 3: All commands
 
@@ -604,7 +628,7 @@ Automated tests never use the real `book_buddy.db`.
 |---|---|
 | The refactor changes what the model sees | Before-and-after comparison (Phase 1) |
 | Engine globals misbehave with web requests | One job slot, one worker |
-| Closing the connection doesn't stop Ollama promptly while it reads a prompt | Test this first in Phase 2, before designing around Stop |
+| Closing the connection doesn't stop Ollama promptly while it reads a prompt | Tested: the app is free at once; Ollama finishes the chunk it's reading, so a short request right after a stop started about 5 seconds later than usual |
 | Long waits feel worse in a UI | Timer, streaming, and reading and browsing that stay usable throughout |
 | A library doesn't support Python 3.14 yet | Check when adding FastAPI and Uvicorn, at the start of Phase 2 |
 | Data loss during development | Backups and a separate development database; the original in `ollama/` is untouched |
@@ -621,3 +645,68 @@ All of these are settled.
 6. **The UI is written in TypeScript.**
 7. **Setting or jumping to passage 50 puts your place at 50**, shows 50, and puts its text in the prompt. Next then shows 51. (Today the engine would show 50 again.)
 8. **A message sent while viewing another passage is about the current passage.** A modal ("Going back to current place: passage 45") asks first. Confirming returns you there and sends the message; cancelling keeps your view and your draft.
+
+## Interaction with LLM models
+
+What the models see, as of Phase 2. The current passage's text is always in Page's prompt, exactly once, however you got there. This was checked on a copy of the database, in both books with a file: as opened, after Set current, after Next (one and three passages), moving back, a section jump, and at the first and last passage.
+
+### Messages to Page
+
+Each request to the chat model (`qwen3:30b-instruct`) has three parts. The model's own template decides where the tool descriptions go.
+
+#### System prompt
+
+About 24,000 characters for the English book and 21,000 for the Russian one when measured. Empty items are left out.
+
+| # | Content |
+|---|---|
+| 1 | Page's persona and rules |
+| 2 | Current date and time |
+| 3 | Your reader profile |
+| 4 | Reading list: every book, with status, place and study progress |
+| 5 | Reading tasks and check-in settings |
+| 6 | Current book's title and author |
+| 7 | Reader's guide to the book |
+| 8 | Study notes on up to 4 sections you most recently finished |
+| 9 | Study notes on the section you're in |
+| 10 | Summary of your past discussions of this book |
+| 11 | Up to 12 earlier messages about this section that aren't in the recent messages |
+| 12 | "Planned next", and threads left open from the last condensed day |
+| 13 | Your own note on your position, if any |
+| 14 | **The two passages before your reading position** |
+| 15 | **The current passage**, if it isn't already in item 14 |
+| 16 | Reply-language rule, unless the book and the replies are both English |
+
+#### Tool descriptions
+
+20 tools, about 10,000 characters. Next leaves out `read_next`, so Page can't skip ahead.
+
+#### Recent messages
+
+Up to 30 recent messages that aren't condensed yet, **from all books**, ending with the one you just sent. If Page uses a tool, its call and result are added, and the model is called again.
+
+### Where the current passage appears
+
+- **After Next to passage 51:** item 14 holds passages 50 and 51, so 51 is included there and item 15 is left out.
+- **After Set current on 50:** item 14 holds 48 and 49, and item 15 adds 50.
+
+### What is never included
+
+A passage you're only viewing, your saved words, and your own notes on passages. (A passage near your place can still be included, as item 14 describes.)
+
+### Other model requests
+
+| Request | What the model gets |
+|---|---|
+| Check-ins | The same system prompt, for the book concerned, with 10 recent messages and no tools |
+| Studying, word explanations, condensing | Their own short prompts. A word explanation includes the passage only if the word occurs in it |
+| Book search, importing | Text for the embedding model (`nomic-embed-text`), not the chat model |
+
+Browsing makes no model requests at all (see [Current passage and browsing](#current-passage-and-browsing)).
+
+### Known limits
+
+- **If Page moves you while replying,** the system prompt isn't rebuilt until your next message. `read_next` returns the new text to Page; `go_to` returns only a confirmation.
+- **Item 9 can be one section ahead.** It follows the *next* passage, so on a section's last passage it gives the next section's notes. The original does this too.
+- **Item 14's label can be wrong.** After Set current on 50, it says you "just read" 48 and 49, even if you skipped them.
+- **Replies about the English book can come out in Russian.** Item 16 is left out for it, and recent messages from a Russian book are the likely cause. The original has the same gap.

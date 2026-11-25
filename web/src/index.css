@@ -1,0 +1,125 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/nunito';
+@import '@fontsource-variable/nunito/wght-italic.css';
+@import '@fontsource-variable/onest';
+
+/* The colors and fonts of the Figma design (see "Settled design" in bookbuddy_app.md). */
+:root {
+  color-scheme: light;
+  --app: #eef1ec;
+  --paper: #fbfcf9;
+  --raised: #ffffff;
+  --border: #d5dbd3;
+  --ink: #1c2420;
+  --muted: #5a665f;
+  --accent: #1f5c4a;
+  --on-accent: #ffffff;
+  --accent-soft: #dceae2;
+  --away: #7a4b00;
+  --away-soft: #fbebcb;
+  --danger: #a3302b;
+  --danger-soft: #f9e1de;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --app: #141816;
+  --paper: #1b201d;
+  --raised: #242b27;
+  --border: #36403a;
+  --ink: #e6ebe6;
+  --muted: #9da9a1;
+  --accent: #7cc4a8;
+  --on-accent: #0f1d17;
+  --accent-soft: #24382f;
+  --away: #f0c274;
+  --away-soft: #3a2e17;
+  --danger: #f0948c;
+  --danger-soft: #41211f;
+}
+
+@theme inline {
+  --color-app: var(--app);
+  --color-paper: var(--paper);
+  --color-raised: var(--raised);
+  --color-border: var(--border);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-away: var(--away);
+  --color-away-soft: var(--away-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --font-sans: 'Onest Variable', sans-serif;
+  --font-book: 'Nunito Variable', sans-serif;
+  --text-passage: 19px;
+  --text-passage--line-height: 32px;
+  --text-title: 24px;
+  --text-title--line-height: 32px;
+  --text-dialog: 20px;
+  --text-dialog--line-height: 28px;
+  --text-body: 14px;
+  --text-body--line-height: 22px;
+  --text-small: 13px;
+  --text-small--line-height: 18px;
+  --text-label: 12px;
+  --text-label--line-height: 16px;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 22px;
+}
+
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}
+
+/* Page's replies: Markdown */
+.reply > * + * {
+  margin-top: 10px;
+}
+.reply ul {
+  list-style: disc;
+  padding-left: 20px;
+}
+.reply ol {
+  list-style: decimal;
+  padding-left: 20px;
+}
+.reply blockquote {
+  border-left: 3px solid var(--border);
+  padding-left: 12px;
+  color: var(--muted);
+}
+.reply a {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.reply code {
+  font-size: 13px;
+}
+.reply pre {
+  overflow-x: auto;
+}
+.reply :is(h1, h2, h3, h4) {
+  font-weight: 600;
+}

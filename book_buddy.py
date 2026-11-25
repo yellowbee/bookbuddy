@@ -343,6 +343,13 @@ def current_passage(bid):
             idx = pos
     return min(idx, total - 1)
 
+def next_passage(bid):
+    """The passage (idx) that Next shows: the one after the current passage, or the first one of a
+    book that hasn't been started."""
+    if get_setting(f"cur_passage_{bid}"):
+        return current_passage(bid) + 1
+    return q("SELECT pos FROM books WHERE id=?", (bid,))[0][0]   # not started, or an old database
+
 def save_message(role, content, proactive=0, book_id=None):
     """Save a message under the current passage. Returns its id."""
     bid = book_id or current_book_id()
@@ -360,6 +367,19 @@ def recent_messages(n=HISTORY_LIMIT):
 class Stopped(Exception):
     """The user stopped a model request. partial is the part of a reply that was already showing."""
     partial = ""
+
+def stop_hooks(stopped, error):
+    """httpx hooks that raise error at the next step of a request (connecting, sending, ...) once
+    stopped() is true. Closing the connection from another thread isn't enough: it does nothing
+    while the connection is still being made."""
+    def trace(event, info):
+        if stopped():
+            raise error
+
+    def on_request(request):
+        request.extensions = {**request.extensions, "trace": trace}
+
+    return {"request": [on_request]}
 
 class CancelToken:
     """Lets another thread stop the model requests made inside `with cancellable(token)`. Stopping
@@ -383,7 +403,7 @@ class CancelToken:
 
     @contextlib.contextmanager
     def _request(self):
-        client = ollama.Client(host=OLLAMA_URL)
+        client = ollama.Client(host=OLLAMA_URL, event_hooks=stop_hooks(lambda: self.stopped, Stopped))
         http = client._client   # ollama has no public way to close a connection
         self._client = http
         try:
@@ -675,9 +695,11 @@ def study_ask(prompt, format=None, what=None):
     parts = []
     study_busy.set()
     try:
-        with httpx.Client(base_url=OLLAMA_URL, timeout=httpx.Timeout(None, connect=10)) as client:
+        off = lambda: _study_cancel.is_set() or (_on_target and _target_off.is_set())
+        with httpx.Client(base_url=OLLAMA_URL, timeout=httpx.Timeout(None, connect=10),
+                          event_hooks=stop_hooks(off, StudyInterrupted)) as client:
             _study_http = client
-            if _study_cancel.is_set():
+            if off():
                 raise StudyInterrupted
             with client.stream("POST", "/api/chat", json=body) as r:
                 r.raise_for_status()
@@ -717,6 +739,8 @@ _last_key = 0.0        # time.time() of the user's last keystroke
 _chat_busy = False     # the buddy is answering the user right now
 _session_book = None   # book id during a /study session: study nonstop until that book is done
 _target = None         # (book id, section idx, announce): study this section right away
+_target_off = threading.Event()    # the user cancelled that study (see cancel_target)
+_on_target = False     # the running step is a target section
 _target_done = threading.Event()   # set when the target section's study ends (done or cancelled)
 _step_started = 0.0    # when the current study step began (keystrokes after it cancel it)
 _announce = True       # print a notice when a study step starts
@@ -757,6 +781,7 @@ def study_now(bid, idx, protect=False):
     if not row:
         return None
     _target_done.clear()
+    _target_off.clear()
     _target = (bid, idx, protect)
     start_study()
     return f"section {idx + 1} ({row[0][0].rsplit(CH_SEP, 1)[-1]})"
@@ -764,7 +789,9 @@ def study_now(bid, idx, protect=False):
 def cancel_target():
     """Stop studying the section that /jump or /next is waiting for."""
     global _target, _protect
+    _target_off.set()   # also stops a step that's just about to start
     _target, _protect = None, False
+    touch()
     interrupt_study()
 
 def end_session_by_key():
@@ -977,7 +1004,7 @@ def next_step():
 def study_pending(wait_for_idle=True, run_step=None):
     """The study loop: wait for the right moment, do one step, repeat until everything is studied.
     run_step(fn, args), if given, runs each step (the nightly job uses it to show progress)."""
-    global _study_wait, _step_started, _announce, _protect
+    global _study_wait, _step_started, _announce, _protect, _on_target
     if not study_lock.acquire(blocking=False):
         return   # already studying in another thread
     _study_wait = wait_for_idle
@@ -994,6 +1021,7 @@ def study_pending(wait_for_idle=True, run_step=None):
                 ui.idle()   # nothing left to study: back to the chat prompt
                 break
             fn, args, is_target, _announce, _protect = pick
+            _on_target = is_target
             _step_started = time.time()
             try:
                 if run_step:
@@ -1097,10 +1125,11 @@ def notes_data(bid, idx):
         "SELECT id, text FROM passage_notes WHERE book_id=? AND passage=? ORDER BY id", (bid, idx))]
 
 def history_data(bid, idx):
-    """The discussion of a passage, oldest first."""
+    """The discussion of a passage, oldest first. idx is None for a book without a file; bid is also
+    None for talk before there's a book."""
     return [{"id": i, "ts": ts, "role": role, "text": shown_message(role, content),
              "proactive": bool(proactive)} for i, ts, role, content, proactive in q(
-        "SELECT id, ts, role, content, proactive FROM messages WHERE book_id=? AND passage=? "
+        "SELECT id, ts, role, content, proactive FROM messages WHERE book_id IS ? AND passage IS ? "
         "ORDER BY id", (bid, idx))]
 
 def shown_message(role, content):
@@ -1342,7 +1371,7 @@ def read_next(count: int = 1) -> str:
         The passage text (already shown to the user).
     """
     bid, name = find_book()
-    pos = q("SELECT pos FROM books WHERE id=?", (bid,))[0][0]
+    pos = next_passage(bid)
     rows = q("SELECT idx, chapter, text FROM passages WHERE book_id=? AND idx>=? ORDER BY idx LIMIT ?",
              (bid, pos, max(1, count)))
     total = q("SELECT COUNT(*) FROM passages WHERE book_id=?", (bid,))[0][0]
@@ -1397,6 +1426,9 @@ def go_to(chapter: str = "", section: int = 0, passage: int = 0, after_chapter: 
     q("UPDATE books SET pos=? WHERE id=?", (idx, bid))
     set_discussion_section(bid, idx)
     set_setting(f"cur_passage_{bid}", idx)
+    place = passage_data(bid, idx)
+    if place:
+        ui.passages([place])   # the user's place is at it, so they see it
     sec = q("SELECT idx FROM sections WHERE book_id=? AND start<=? AND end>=?", (bid, idx, idx))
     global _pending_study
     studying = study_now(bid, sec[0][0], protect=_from_command) if sec else None
@@ -2058,6 +2090,11 @@ def system_prompt(bid=None):
         if recent:
             shown = "\n\n".join(f"[{ch} · passage {i + 1}]\n{t}" for i, ch, t in reversed(recent))
             parts.append(f"The passage(s) the user just read (their position ends here):\n{shown}")
+        here = current_passage(bid)
+        if here is not None and here not in [i for i, _, _ in recent]:   # after moving there
+            ch, text = q("SELECT chapter, text FROM passages WHERE book_id=? AND idx=?", (bid, here))[0]
+            parts.append(f"The passage the user is on now (it's on their screen):\n"
+                         f"[{ch} · passage {here + 1}]\n{text}")
         lang = reply_language(bid)
         if lang != "English" or book_language(bid) != "English":
             parts.append(
@@ -2408,7 +2445,7 @@ HELP = f"""Commands: /addnote <text>  add a note of your own to the current pass
           /help      show this list
           /history [passage]  the full discussion of a passage, e.g. /history 24
                      (default: the current passage)
-          /jump <n>  move to the start of section n, then /next to read it
+          /jump <n>  move to the start of section n and show it; /next then reads on
           /lang [language]  reply language for the current book, e.g. /lang English, /lang Russian;
                      /lang alone goes back to the book's own language. You can also just ask.
           /next [n]  show the next passage(s) and discuss
@@ -2501,23 +2538,30 @@ def cmd_study(arg):
     else:
         ui.result(start_session(arg), "study")
 
-def cmd_jump(arg):
+def move_to(**where):
+    """Move the user's place (see go_to) and study the section there if needed.
+    Returns (what happened, text typed meanwhile)."""
     global _from_command
-    arg = arg.strip().lstrip("Ss")
-    if not arg.isdigit():
-        return ui.error("Usage: /jump <section number>, e.g. /jump 5 (see /sections)")
     _from_command = True   # protected study; wait_for_study shows it
     try:
-        result = go_to(section=int(arg))
+        result = go_to(**where)
     finally:
         _from_command = False
     studying = _pending_study if result.startswith("Moved") else None
-    ui.result(result.replace(f" Studying {studying} now.", "") if studying else result, "place")
+    result = result.replace(f" Studying {studying} now.", "") if studying else result
+    ui.result(result, "place")
     typed = ""
     if studying:   # an unstudied section: study it now; typing waits for it
         typed, _ = ui.wait_for_study(studying)
+    return result, typed
+
+def cmd_jump(arg):
+    arg = arg.strip().lstrip("Ss")
+    if not arg.isdigit():
+        return ui.error("Usage: /jump <section number>, e.g. /jump 5 (see /sections)")
+    result, typed = move_to(section=int(arg))
     if result.startswith("Moved"):
-        ui.result("Type /next to read from there.", "hint")
+        ui.result("Type /next to read on.", "hint")
     return CommandResult(typed=typed)
 
 def cmd_remove(arg):

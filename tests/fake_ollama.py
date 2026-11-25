@@ -10,6 +10,7 @@ class FakeOllama:
         self.requests = []       # (path, body) of every request
         self.delay = 0.0         # seconds before the first byte of a chat reply
         self.study_delay = 0.0   # the same, for studying a section
+        self.word_delay = 0.0    # seconds between the words of a reply
         self.hang_after = None   # stream this many words, then stall
         self.fail = False        # answer chats with an error
         self.disconnected = threading.Event()   # a client hung up on us
@@ -18,6 +19,9 @@ class FakeOllama:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
+
+            def do_GET(self):   # /api/version
+                fake.send(self, {"version": "fake"})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -68,6 +72,8 @@ class FakeOllama:
         for i, w in enumerate(words):
             if self.hang_after is not None and i == self.hang_after:
                 self.wait(h, 60)
+            if self.word_delay:
+                time.sleep(self.word_delay)
             h.wfile.write((json.dumps(self.chunk(w if i == 0 else " " + w)) + "\n").encode())
             h.wfile.flush()
         h.wfile.write((json.dumps(self.chunk("", calls, True)) + "\n").encode())
