@@ -3,6 +3,7 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { App } from './App'
+import { cleanSelection } from './components/WordPopover'
 import { addToken } from './useBookBuddy'
 
 // The server, as far as these tests need it. (The main flows run for real in e2e/.)
@@ -78,6 +79,14 @@ test('pieces of a reply', () => {
   expect(addToken('ab', 2, 'c')).toBe('abc')
   expect(addToken('abc', 2, 'c')).toBe('abc') // already had it
   expect(addToken('a', 2, 'c')).toBe(null) // one is missing
+})
+
+test('a selection becomes one word or phrase', () => {
+  expect(cleanSelection(' «поплёлся», ')).toBe('поплёлся')
+  expect(cleanSelection('oil,\ncan')).toBe('oil can') // commas would split it into two words
+  expect(cleanSelection('far-off')).toBe('far-off')
+  expect(cleanSelection(' , ')).toBe('')
+  expect(cleanSelection('one two three four five six seven')).toBe('') // a sentence, not a phrase
 })
 
 test('a reply never shows as HTML or loads images', async () => {

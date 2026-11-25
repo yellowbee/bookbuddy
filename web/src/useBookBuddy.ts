@@ -168,6 +168,8 @@ export function useBookBuddy(onRestore: (text: string) => void) {
     dismiss: (key: number) => setNotices((all) => all.filter((n) => n.key !== key)),
     send: (text: string) => act(() => api.send(place, text)),
     next: (count: number, discuss: boolean) => act(() => api.next(place, count, discuss)),
+    /** Save a word or phrase under the current passage; the model then explains it. */
+    saveWord: (text: string) => act(() => api.saveWord(place, text)),
     setCurrent: (passage: number) => act(() => api.move(place, passage)),
     switchBook: (id: number) => act(() => api.switchBook(id)),
     stop: (job: number) => api.cancel(job).catch((e: Error) => notify(e.message)),

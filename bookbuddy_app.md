@@ -61,6 +61,9 @@ This is the plan for turning Book Buddy into a web app. The left side shows the 
     - [Where the current passage appears](#where-the-current-passage-appears)
     - [What is never included](#what-is-never-included)
     - [Other model requests](#other-model-requests)
+    - [Selecting text](#selecting-text)
+       - [Looking it up](#looking-it-up)
+       - [Saving it](#saving-it)
     - [Known limits](#known-limits)
 
 ---
@@ -185,7 +188,11 @@ The original in `ollama/`, and any scheduled nightly job that runs it, keep work
 - **Title:** the same one the terminal shows (book, chapter, section, passage).
 - **Text:** real paragraphs. The stored text keeps them; the terminal only squeezes them for the screen.
 - **Next passage:** runs `/next`. A small menu offers 2 or 3 at once; they're shown one under the other, with the last one marked as current. Next starts a discussion by default; the menu also has **Read without discussing**.
-- **Selecting text:** a small popover offers Save word, Find word, and Ask (quotes the selection in the message box). Selected commas are removed for the word actions, because the word commands treat commas as separators.
+- **Selecting text:** selecting a word or phrase (up to 6 words) in the passage looks it up in the viewed passage's word list, in any form, as `/findwords` matches ("light" finds a saved "lit"). The lookup only reads: no model. Commas, and quotes or punctuation around the selection, are removed, because the word commands treat commas as separators. Longer selections, such as a sentence selected to copy it, show nothing.
+  - **Already saved:** a popover under the selection shows the entry as the Words tab has it: the word, its meaning and any conjugation.
+  - **Not saved:** a small menu offers **Save word** and **Cancel**. Save word saves it under the current passage and has the model explain it, like `/addwords`. The word appears in the Words tab at once with "Explaining…" and Stop, and the header reads "Explaining <word>". If it can't be explained, it stays, unexplained.
+  - Save word is disabled, with the reason, while viewing another passage ("View only. Set this passage as current to save words.") or while Page is busy.
+  - Ask (quoting the selection in the message box) is still to come.
 - **Books without a file:** shows your recorded position and how to attach a file, instead of text.
 
 ### Current passage and browsing
@@ -449,7 +456,8 @@ All under `/api`, JSON in and out.
 | `GET /books/{id}/passages/{n}` | One passage, with its title |
 | `GET /books/{id}/passages/{n}/words`, `/notes`, `/history` | Tab contents; `/history` also fills the conversation area |
 | `POST /next`, `POST /move` | Read on, with or without a discussion; move to a section or passage (Set current uses this) |
-| `POST /words`, `POST /words/find`, `DELETE /words/{id}` | Words on the current passage |
+| `GET /books/{id}/passages/{n}/words/find?text=` | Saved words of a passage matching a selection, in any form (built) |
+| `POST /words`, `POST /words/find`, `DELETE /words/{id}` | Words on the current passage (`POST /words` is built: it saves one selected word or phrase) |
 | `POST /notes`, `DELETE /notes/{id}` | Notes on the current passage |
 | `DELETE /messages/{id}` | A message of the current passage |
 | `GET /tasks`, `DELETE /tasks/{id}` | Reading tasks |
@@ -703,6 +711,37 @@ A passage you're only viewing, your saved words, and your own notes on passages.
 | Book search, importing | Text for the embedding model (`nomic-embed-text`), not the chat model |
 
 Browsing makes no model requests at all (see [Current passage and browsing](#current-passage-and-browsing)).
+
+### Selecting text
+
+Selecting a word or phrase in the passage involves the model only if you choose **Save word**.
+
+#### Looking it up
+
+As soon as you select, the browser cleans the selection (commas, and quotes or punctuation around it, are removed; more than 6 words or 80 characters shows nothing) and asks the server `GET /books/{id}/passages/{n}/words/find`. The server matches it against the words saved under that passage:
+
+1. The same spelling, ignoring case and treating ё as е.
+2. If none, another form of the same word: the dictionary forms that pymorphy3, a Russian dictionary on this PC, gives for each word, plus the form saved at the start of a word's notes, such as "(light, verb)".
+
+This only reads. No request goes to Ollama, nothing is saved, and Page's prompt, your place and any reply or studying under way stay as they are. A match is shown from the saved notes.
+
+#### Saving it
+
+**Save word** sends `POST /words` with the word and the passage the browser shows as your place. The server refuses if your place has changed since, or if Page is busy. Otherwise it runs the engine's `add_words`, as `/addwords` does, in the one job slot:
+
+1. The word is saved under the current passage, without notes, so it isn't lost if the next steps fail or are stopped.
+2. Background studying is interrupted, so the model is free.
+3. **The explanation request:** a one-off request to the chat model (`qwen3:30b-instruct`), with no system prompt, tools or chat history, at temperature 0 and with thinking off. It has:
+   - the word and the book's language
+   - for a Russian word the dictionary can only read as a verb, a hint naming the verb
+   - **the current passage's text, only if the word occurs in it** in roughly the same form; otherwise the model tends to invent a link to the passage
+   - a request for JSON: the word's language, dictionary form, part of speech, whether it's a verb, and an English explanation of 1–3 sentences
+4. **For a verb, the conjugation:** for a Russian verb the dictionary knows, the dictionary writes it, with no model request. Otherwise a second request asks the model for the conjugation, which is then marked "written by the model, may be wrong" (except in English).
+5. The notes, such as "(поплестись, verb) …" followed by the conjugation, are saved with the word.
+
+The browser hears about each step: the word appears in the Words tab, "Explaining <word>" shows in the header, and the notes appear when they're saved. **Stop** closes the connection to Ollama, and the word stays without notes.
+
+The explanation doesn't become part of the conversation, and saved words never go into Page's prompt (see [What is never included](#what-is-never-included)). Page learns of the word only if you mention it.
 
 ### Known limits
 

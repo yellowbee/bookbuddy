@@ -290,3 +290,61 @@ test('theme and split are remembered', async ({ page }) => {
   expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark')
   expect(Math.abs((await width()) - w)).toBeLessThan(3)
 })
+
+/** Select a word in the passage text, as a reader would with the mouse. */
+const select = async (p: Page, word: string) => {
+  await p.evaluate((w) => {
+    const area = document.querySelector('[aria-label="Passage text"]')!
+    const walker = document.createTreeWalker(area, NodeFilter.SHOW_TEXT)
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const i = n.textContent!.indexOf(w)
+      if (i < 0) continue
+      const range = document.createRange()
+      range.setStart(n, i)
+      range.setEnd(n, i + w.length)
+      getSelection()!.removeAllRanges()
+      getSelection()!.addRange(range)
+      n.parentElement!.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
+      return
+    }
+    throw new Error(`No "${w}" in the passage`)
+  }, word)
+}
+
+test('selecting a saved word shows it; selecting another offers to save it', async ({ page, request }) => {
+  await fake(request, { delay: 1 })
+  await select(page, 'lit')
+  const entry = page.getByRole('tooltip')
+  await expect(entry).toContainText('(light, verb) To start burning.')
+  await expect(entry).toContainText('Conjugation: x')
+  await page.keyboard.press('Escape')
+  await expect(entry).toBeHidden()
+
+  await select(page, 'wick')
+  await expect(button(page, 'Save word')).toBeVisible()
+  await button(page, 'Cancel').click()
+  await expect(button(page, 'Save word')).toBeHidden()
+  await expect(page.getByRole('tab', { name: 'Words 2' })).toBeVisible()
+
+  await select(page, 'wick')
+  await button(page, 'Save word').click()
+  await expect(page.getByRole('tab', { name: 'Words 3' })).toBeVisible()
+  await expect(page.getByText('Explaining…')).toBeVisible()
+  await expect(page.getByText('Explaining wick')).toBeVisible() // the header
+  await expect(page.getByText('(word, verb) Fake explanation.')).toBeVisible()
+  await idle(page)
+  await select(page, 'wick')
+  await expect(page.getByRole('tooltip')).toContainText('(word, verb) Fake explanation.')
+  await page.keyboard.press('Escape')
+
+  await goTo(page, 4) // only your place can take new words
+  await select(page, 'oil')
+  await expect(button(page, 'Save word')).toBeDisabled()
+  await expect(page.getByText('View only. Set this passage as current to save words.')).toBeVisible()
+})
+
+test('a long selection is left alone', async ({ page }) => {
+  await select(page, 'She trimmed the wick, wiped the glass with her sleeve')
+  await page.waitForTimeout(300)
+  await expect(button(page, 'Save word')).toBeHidden()
+})

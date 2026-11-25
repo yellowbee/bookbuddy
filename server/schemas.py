@@ -22,5 +22,9 @@ class Move(Place):
     to: int = Field(ge=1)
 
 
+class NewWord(Place):
+    text: str = Field(max_length=200)   # a word or phrase selected in the passage
+
+
 class Activity(BaseModel):
     draft: bool = False   # there is text in the message box

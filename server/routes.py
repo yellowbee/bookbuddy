@@ -1,13 +1,13 @@
 """The API. Every GET is read-only and never involves the model."""
 import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 import book_buddy as bb
 from .events import bus
 from .jobs import Refused, here, publish_place, runner
-from .schemas import Activity, Input, Move, Next, Place
+from .schemas import Activity, Input, Move, NewWord, Next, Place
 
 router = APIRouter(prefix="/api")
 # Typed commands that work in the browser so far; the rest come with Phase 3.
@@ -27,6 +27,11 @@ def start(*args, **kw):
 
 def placed(p: Place):
     return p.book_id, p.passage
+
+
+def one_word(text):
+    """A selection as a single word or phrase: the word commands treat commas as separators."""
+    return " ".join(text.replace(",", " ").split())
 
 
 def check_book(bid):
@@ -79,6 +84,19 @@ def passage(bid: int, n: int):
 def words(bid: int, n: int):
     check_passage(bid, n)
     return bb.words_data(bid, n - 1)
+
+
+@router.get("/books/{bid}/passages/{n}/words/find")
+def find_word(bid: int, n: int, text: str = Query(max_length=200)):
+    """The saved words of a passage that match a selection: the same spelling, or else another form
+    of the same word, as /findwords matches. Only reads (the dictionary, not the model)."""
+    check_passage(bid, n)
+    word, rows = one_word(text), bb.words_data(bid, n - 1)
+    if not word:
+        return []
+    plain = lambda w: w.casefold().replace("ё", "е")
+    return ([w for w in rows if plain(w["word"]) == plain(word)]
+            or [w for w in rows if bb.word_forms(word) & bb.word_forms(w["word"], w["notes"])])
 
 
 @router.get("/books/{bid}/passages/{n}/notes")
@@ -135,6 +153,17 @@ def run_command(job, text):
 def next_passage(body: Next):
     return start("next", lambda job: bb.next_passages(body.count, body.discuss), placed(body),
                  shown=bb.shown_message("user", bb.NEXT_OPENER) if body.discuss else None)
+
+
+@router.post("/words")
+def save_word(body: NewWord):
+    """Save a word or phrase under the current passage, then have the model explain it."""
+    word = one_word(body.text)
+    if not word:
+        refuse(400, "bad", "There's no word to save.")
+    if body.book_id is None or body.passage is None:
+        refuse(400, "bad", "There's no passage to save it under.")
+    return start("word", lambda job: bb.add_words(word), placed(body))
 
 
 @router.post("/move")

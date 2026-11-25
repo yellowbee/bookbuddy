@@ -19,9 +19,9 @@ export interface CurrentBook extends Book {
 
 export interface Job {
   id: number
-  kind: 'input' | 'command' | 'next' | 'move' | 'switch'
+  kind: 'input' | 'command' | 'next' | 'move' | 'switch' | 'word'
   phase: 'working' | 'studying' | 'replying'
-  what: string // what is being studied
+  what: string // what is being studied or explained
   book_id: number | null
   passage: number | null // where the reply will be filed
   from_book: number | null
@@ -136,6 +136,9 @@ export const api = {
   state: () => get<AppState>('/state'),
   passage: (book: number, n: number) => get<Passage>(`/books/${book}/passages/${n}`),
   words: (book: number, n: number) => get<Word[]>(`/books/${book}/passages/${n}/words`),
+  /** Saved words of a passage that match a selection, in any form. */
+  findWord: (book: number, n: number, text: string) =>
+    get<Word[]>(`/books/${book}/passages/${n}/words/find?text=${encodeURIComponent(text)}`),
   notes: (book: number, n: number) => get<Note[]>(`/books/${book}/passages/${n}/notes`),
   history: (book: number | null, n: number | null) =>
     get<Message[]>(
@@ -143,9 +146,14 @@ export const api = {
     ),
   send: (place: Place, text: string) => post<JobStarted>('/input', { ...place, text }),
   next: (place: Place, count: number, discuss: boolean) => post<JobStarted>('/next', { ...place, count, discuss }),
+  saveWord: (place: Place, text: string) => post<JobStarted>('/words', { ...place, text }),
   move: (place: Place, to: number) => post<JobStarted>('/move', { ...place, to }),
   switchBook: (book: number) => post<JobStarted>(`/books/${book}/current`),
   cancel: (job: number) => post<{ stopped: boolean }>(`/jobs/${job}/cancel`),
   activity: (draft: boolean) => post<object>('/activity', { draft }),
   checkOllama: () => post<{ ok: boolean }>('/ollama/check'),
 }
+
+/** Whether a job is explaining this word now (its `what` reads "Explaining 1/2: word"). */
+export const isExplaining = (job: Job | null | undefined, word: string) =>
+  job?.kind === 'word' && job.what.endsWith(`: ${word.slice(0, 30)}`)

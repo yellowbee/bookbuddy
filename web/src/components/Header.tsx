@@ -19,7 +19,9 @@ export function Header({ bb }: { bb: BookBuddy }) {
       : job
         ? job.phase === 'replying'
           ? `${name} is replying`
-          : 'Working'
+          : job.kind === 'word' && job.what
+            ? job.what.replace(/ \d+\/\d+:/, '') // "Explaining поплёлся"
+            : 'Working'
         : state?.ollama === false
           ? `${name}: unavailable`
           : `${name}: idle`

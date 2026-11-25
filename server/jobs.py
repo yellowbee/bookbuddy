@@ -165,6 +165,25 @@ class ServerOutput(bb.Output):
     def failed(self, what, error):
         bus.publish("notice", text=f"{what.capitalize()} error: {error}", kind="error")
 
+    def word(self, event, **d):
+        if event in ("saving", "explained"):   # the word appears, then its explanation
+            if event == "explained":
+                runner.set_ollama(True)
+            bus.publish("changed")
+        elif event == "failed":
+            e = d["error"]
+            text = (runner._explain(e) if isinstance(e, (httpx.ConnectError, ConnectionError))
+                    else f"Couldn't explain {d['word']}: {e}")
+            bus.publish("notice", text=text, kind="error")
+        elif event == "exists":
+            bus.publish("notice", text=f"{d['word']} is already saved.", kind="status")
+
+    def run(self, fn, *args, what):
+        job = runner.current
+        if job:
+            job.set_phase("working", what)   # e.g. "Explaining 1/1: поплёлся"
+        return fn(*args)
+
     def reply(self, fn, *args):
         job = runner.current
         job.set_phase("replying")

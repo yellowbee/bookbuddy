@@ -1,10 +1,13 @@
 import { useQuery } from '@tanstack/react-query'
 import { Tabs } from 'radix-ui'
 import { useState, type ReactNode } from 'react'
-import { api } from '../api'
+import { api, isExplaining } from '../api'
+import type { BookBuddy } from '../useBookBuddy'
 
-/** Words, notes and history of the viewed passage. (Adding and deleting come with Phase 3.) */
-export function PassageTabs({ book, passage }: { book: number; passage: number }) {
+/** Words, notes and history of the viewed passage. (Adding and deleting come with Phase 3; words can
+ * already be saved by selecting them in the text.) */
+export function PassageTabs({ bb, book, passage }: { bb: BookBuddy; book: number; passage: number }) {
+  const job = bb.state?.job
   const [tab, setTab] = useState('words')
   const [open, setOpen] = useState(localStorage.getItem('tabs') !== 'closed')
   const words = useQuery({ queryKey: ['words', book, passage], queryFn: () => api.words(book, passage) })
@@ -47,7 +50,15 @@ export function PassageTabs({ book, passage }: { book: number; passage: number }
       <div className={open ? 'h-36 overflow-y-auto py-1.5' : 'hidden'}>
         <Tabs.Content value="words" tabIndex={-1}>
           <List items={words.data} empty="No words saved on this passage yet.">
-            {(w) => <Word key={w.id} word={w.word} notes={w.notes} />}
+            {(w) => (
+              <Word
+                key={w.id}
+                word={w.word}
+                notes={w.notes}
+                explaining={!bb.away && isExplaining(job, w.word)}
+                onStop={() => job && void bb.stop(job.id)}
+              />
+            )}
           </List>
         </Tabs.Content>
         <Tabs.Content value="notes" tabIndex={-1}>
@@ -81,12 +92,27 @@ function List<T>({ items, empty, children }: { items?: T[]; empty: string; child
 }
 
 /** The first line of the notes is the meaning; more (a conjugation) opens below. */
-function Word({ word, notes }: { word: string; notes: string | null }) {
-  const [meaning, ...more] = (notes ?? 'Not explained yet').split('\n')
+function Word({
+  word,
+  notes,
+  explaining,
+  onStop,
+}: {
+  word: string
+  notes: string | null
+  explaining: boolean
+  onStop: () => void
+}) {
+  const [meaning, ...more] = (notes ?? (explaining ? 'Explaining…' : 'Not explained yet')).split('\n')
   const line = (
     <>
       <span className="font-medium">{word}</span>
       <span className="ml-3 text-small text-muted">{meaning}</span>
+      {!notes && explaining && (
+        <button type="button" onClick={onStop} className="ml-3 text-small font-medium text-danger hover:underline">
+          Stop
+        </button>
+      )}
     </>
   )
   if (!more.length) return <p className="py-2">{line}</p>

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, type Passage } from '../api'
 import type { BookBuddy } from '../useBookBuddy'
 import { PassageTabs } from './PassageTabs'
+import { pickSelection, WordPopover, type Picked } from './WordPopover'
 import { Button, floating, menuItem } from './ui'
 
 const usePassage = (book: number | null, n: number | null) =>
@@ -20,9 +21,14 @@ export function PassageArea({ bb }: { bb: BookBuddy }) {
   const bookId = book?.id ?? null
   const { data: passage, error } = usePassage(bookId, viewed)
   const scroller = useRef<HTMLDivElement>(null)
+  const textBox = useRef<HTMLDivElement>(null)
+  const [picked, setPicked] = useState<Picked | null>(null)
   useEffect(() => {
     if (scroller.current) scroller.current.scrollTop = 0
+    setPicked(null)
   }, [bookId, viewed])
+  // After the mouse or Shift+arrows: the browser has settled the selection by the next tick.
+  const pick = () => setTimeout(() => setPicked(textBox.current && pickSelection(textBox.current)))
 
   if (!state) return null
   if (!book) return <NoBook bb={bb} />
@@ -43,7 +49,15 @@ export function PassageArea({ bb }: { bb: BookBuddy }) {
           </Button>
         </div>
       )}
-      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-10 py-6.5" tabIndex={0} aria-label="Passage text">
+      <div
+        ref={scroller}
+        className="min-h-0 flex-1 overflow-y-auto px-10 py-6.5"
+        tabIndex={0}
+        aria-label="Passage text"
+        onMouseUp={pick}
+        onKeyUp={(e) => e.shiftKey && pick()}
+        onScroll={() => setPicked(null)}
+      >
         {error && <p className="text-danger">{error.message}</p>}
         {passage && (
           <>
@@ -52,12 +66,17 @@ export function PassageArea({ bb }: { bb: BookBuddy }) {
               <Earlier key={n} book={book.id} n={n} />
             ))}
             {bb.run.length > 1 && <PassageMark n={passage.passage} />}
-            <Text text={passage.text} />
+            <div ref={textBox}>
+              <Text text={passage.text} />
+            </div>
           </>
         )}
       </div>
+      {picked && passage && (
+        <WordPopover bb={bb} book={book.id} passage={passage.passage} picked={picked} onClose={() => setPicked(null)} />
+      )}
       <Controls bb={bb} total={passage?.total ?? book.passages} locked={locked} />
-      <PassageTabs book={book.id} passage={viewed} />
+      <PassageTabs bb={bb} book={book.id} passage={viewed} />
     </section>
   )
 }

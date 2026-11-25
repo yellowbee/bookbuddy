@@ -346,6 +346,61 @@ def test_typed_commands(srv):
     assert post(srv, "/input", text="  ").status_code == 400
 
 
+# ---------- selecting words ----------
+def find(srv, text, n=3):
+    r = srv.http.get(f"/api/books/1/passages/{n}/words/find", params={"text": text})
+    assert r.status_code == 200, r.text
+    return [w["word"] for w in r.json()]
+
+
+def test_finding_a_selected_word_only_reads(srv):
+    before, requests = dump(srv), len(srv.fake.requests)
+    assert find(srv, "Lit") == ["lit"] and find(srv, " lamp, ") == ["lamp"]
+    assert find(srv, "light") == ["lit"]   # the dictionary form saved in its notes
+    assert find(srv, "oil") == [] and find(srv, ",") == [] and find(srv, "lit", n=4) == []
+    assert dump(srv) == before and len(srv.fake.requests) == requests
+    assert srv.http.get("/api/books/1/passages/9/words/find", params={"text": "x"}).status_code == 404
+
+
+def test_saving_a_selected_word(srv):
+    end = done(srv, "/words", text="oil, can")   # commas aren't separators here: one phrase
+    assert end["state"] == "done" and end["kind"] == "word"
+    words = srv.http.get("/api/books/1/passages/3/words").json()
+    assert words[-1]["word"] == "oil can" and words[-1]["notes"].startswith("(word, verb) Fake explanation.")
+    assert find(srv, "oil can") == ["oil can"]
+    jobs = [e["job"] for e in srv.events if e["type"] == "job"]
+    assert any(j["what"] == "Explaining 1/1: oil can" for j in jobs)
+    assert any(e["type"] == "changed" for e in srv.events)
+
+
+def test_saving_a_word_needs_your_place_and_a_free_slot(srv):
+    r = srv.http.post("/api/words", json={"book_id": 1, "passage": 4, "text": "oil"})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "moved"
+    assert post(srv, "/words", text=" , ").status_code == 400
+    srv.fake.delay = 5
+    assert post(srv, "/input", text="hi").status_code == 200
+    assert post(srv, "/words", text="oil").json()["detail"]["code"] == "busy"
+    assert len(srv.http.get("/api/books/1/passages/3/words").json()) == 2
+
+
+def test_stop_explaining_a_word(srv):
+    srv.fake.delay = 5
+    job = post(srv, "/words", text="oil").json()["job"]
+    wait_for(lambda: srv.fake.requests)
+    srv.http.post(f"/api/jobs/{job}/cancel")
+    idle(srv)
+    assert [e for e in srv.events if e["type"] == "job_end"][-1]["state"] == "stopped"
+    words = srv.http.get("/api/books/1/passages/3/words").json()
+    assert words[-1]["word"] == "oil" and words[-1]["notes"] is None   # kept, to explain later
+
+
+def test_a_word_that_cant_be_explained(srv):
+    srv.fake.fail = True
+    end = done(srv, "/words", text="oil")
+    assert end["state"] == "done"
+    assert "Couldn't explain oil" in [e for e in srv.events if e["type"] == "notice"][-1]["text"]
+
+
 # ---------- security, events ----------
 def test_only_our_own_page(srv):
     get = lambda **h: srv.http.get("/api/state", headers=h).status_code
