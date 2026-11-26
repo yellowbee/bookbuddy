@@ -4,19 +4,39 @@ import { useState, type ReactNode } from 'react'
 import { api, isExplaining } from '../api'
 import type { BookBuddy } from '../useBookBuddy'
 
-/** Words, notes and history of the viewed passage. (Adding and deleting come with Phase 3; words can
- * already be saved by selecting them in the text.) */
-export function PassageTabs({ bb, book, passage }: { bb: BookBuddy; book: number; passage: number }) {
+/** The height of the tab row: all that shows when the tabs are hidden. */
+export const TABS_HEADER = 41
+
+/** Words, notes and history of the viewed passage, in the lower part of the passage area, which can be
+ * resized or hidden. (Adding and deleting come with Phase 3; words can already be saved by selecting
+ * them in the text.) */
+export function PassageTabs({
+  bb,
+  book,
+  passage,
+  open,
+  onOpen,
+}: {
+  bb: BookBuddy
+  book: number
+  passage: number
+  open: boolean
+  onOpen: (open: boolean) => void
+}) {
   const job = bb.state?.job
   const [tab, setTab] = useState('words')
-  const [open, setOpen] = useState(localStorage.getItem('tabs') !== 'closed')
-  const words = useQuery({ queryKey: ['words', book, passage], queryFn: () => api.words(book, passage) })
-  const notes = useQuery({ queryKey: ['notes', book, passage], queryFn: () => api.notes(book, passage) })
-  const history = useQuery({ queryKey: ['history', book, passage], queryFn: () => api.history(book, passage) })
-  const toggle = (o: boolean) => {
-    setOpen(o)
-    localStorage.setItem('tabs', o ? 'open' : 'closed')
-  }
+  const words = useQuery({
+    queryKey: ['words', book, passage],
+    queryFn: () => api.words(book, passage),
+  })
+  const notes = useQuery({
+    queryKey: ['notes', book, passage],
+    queryFn: () => api.notes(book, passage),
+  })
+  const history = useQuery({
+    queryKey: ['history', book, passage],
+    queryFn: () => api.history(book, passage),
+  })
   const tabs = [
     ['words', 'Words', words.data?.length],
     ['notes', 'Notes', notes.data?.length],
@@ -24,14 +44,14 @@ export function PassageTabs({ bb, book, passage }: { bb: BookBuddy; book: number
   ] as const
 
   return (
-    <Tabs.Root value={tab} onValueChange={setTab} className="shrink-0 border-t border-border px-10">
-      <div className="flex items-center border-b border-border">
+    <Tabs.Root value={tab} onValueChange={setTab} className="flex h-full flex-col px-10">
+      <div className="flex shrink-0 items-center border-b border-border" style={{ height: TABS_HEADER }}>
         <Tabs.List className="flex flex-1 gap-6" aria-label="About this passage">
           {tabs.map(([key, label, count]) => (
             <Tabs.Trigger
               key={key}
               value={key}
-              onClick={() => toggle(true)}
+              onClick={() => onOpen(true)}
               className="py-2.5 text-[14px] leading-5 font-medium text-muted data-[state=active]:text-accent"
             >
               {label} {count ?? ''}
@@ -41,13 +61,13 @@ export function PassageTabs({ bb, book, passage }: { bb: BookBuddy; book: number
         <button
           type="button"
           aria-expanded={open}
-          onClick={() => toggle(!open)}
+          onClick={() => onOpen(!open)}
           className="py-2.5 text-small text-muted hover:text-ink"
         >
           {open ? 'Hide' : 'Show'}
         </button>
       </div>
-      <div className={open ? 'h-36 overflow-y-auto py-1.5' : 'hidden'}>
+      <div className={open ? 'min-h-0 flex-1 overflow-y-auto py-1.5' : 'hidden'}>
         <Tabs.Content value="words" tabIndex={-1}>
           <List items={words.data} empty="No words saved on this passage yet.">
             {(w) => (

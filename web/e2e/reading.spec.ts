@@ -279,7 +279,7 @@ test('a page reply cannot load anything from elsewhere', async ({ page }) => {
 
 test('theme and split are remembered', async ({ page }) => {
   await button(page, 'Use the dark theme').click()
-  const separator = page.getByRole('separator')
+  const separator = page.getByRole('separator', { name: 'Resize the two areas' })
   await separator.focus()
   await page.keyboard.press('ArrowLeft')
   const width = async () => Math.round((await page.getByLabel('Passage', { exact: true }).boundingBox())!.width)
@@ -347,4 +347,32 @@ test('a long selection is left alone', async ({ page }) => {
   await select(page, 'She trimmed the wick, wiped the glass with her sleeve')
   await page.waitForTimeout(300)
   await expect(button(page, 'Save word')).toBeHidden()
+})
+
+test('the tabs can be resized and hidden, and stay that way', async ({ page }) => {
+  const tabs = () => page.getByRole('tabpanel')
+  const height = async () => Math.round((await tabs().locator('..').boundingBox())!.height)
+  const before = await height()
+  const separator = page.getByRole('separator', { name: 'Resize the passage and its tabs' })
+  const box = (await separator.boundingBox())!
+  await page.mouse.move(box.x + 100, box.y)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 100, box.y - 150, { steps: 5 })
+  await page.mouse.up()
+  await page.waitForTimeout(400)
+  const taller = await height()
+  expect(taller).toBeGreaterThan(before + 100)
+  await expect(text(page, 3)).toBeVisible()
+  await page.reload()
+  await isPlace(page, 3)
+  expect(Math.abs((await height()) - taller)).toBeLessThan(3)
+
+  await button(page, 'Hide').click()
+  await expect(tabs()).toBeHidden()
+  await page.reload()
+  await isPlace(page, 3)
+  await expect(tabs()).toBeHidden()
+  await page.getByRole('tab', { name: 'Notes 1' }).click() // a tab shows them again, at their size
+  await expect(page.getByText('My note')).toBeVisible()
+  expect(Math.abs((await height()) - taller)).toBeLessThan(3)
 })

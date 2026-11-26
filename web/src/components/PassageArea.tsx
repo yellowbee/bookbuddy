@@ -1,9 +1,10 @@
 import { useQuery } from '@tanstack/react-query'
 import { DropdownMenu, Popover } from 'radix-ui'
 import { useEffect, useRef, useState } from 'react'
+import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from 'react-resizable-panels'
 import { api, type Passage } from '../api'
 import type { BookBuddy } from '../useBookBuddy'
-import { PassageTabs } from './PassageTabs'
+import { PassageTabs, TABS_HEADER } from './PassageTabs'
 import { pickSelection, WordPopover, type Picked } from './WordPopover'
 import { Button, floating, menuItem } from './ui'
 
@@ -29,6 +30,12 @@ export function PassageArea({ bb }: { bb: BookBuddy }) {
   }, [bookId, viewed])
   // After the mouse or Shift+arrows: the browser has settled the selection by the next tick.
   const pick = () => setTimeout(() => setPicked(textBox.current && pickSelection(textBox.current)))
+  const split = useDefaultLayout({
+    id: 'passage-split',
+    storage: localStorage,
+  })
+  const tabsPanel = usePanelRef()
+  const [tabsOpen, setTabsOpen] = useState(true)
 
   if (!state) return null
   if (!book) return <NoBook bb={bb} />
@@ -36,47 +43,89 @@ export function PassageArea({ bb }: { bb: BookBuddy }) {
 
   const locked = !bb.connected || !!state.job
   return (
-    <section aria-label="Passage" className="flex h-full min-h-0 flex-col bg-paper">
-      {away && (
-        <div className="flex items-center gap-2 bg-away-soft px-4 py-2.5 pl-10 text-away">
-          <span role="status" className="flex-1 text-[14px] font-medium">
-            Viewing passage {viewed}. Your place is {state.passage}.
-            {bb.replyReady && ` ${state.name}’s reply is ready there.`}
-          </span>
-          <Button onClick={bb.returnToPlace}>Return to {state.passage}</Button>
-          <Button kind="away" disabled={locked} onClick={() => bb.setCurrent(viewed)}>
-            Set current
-          </Button>
-        </div>
-      )}
-      <div
-        ref={scroller}
-        className="min-h-0 flex-1 overflow-y-auto px-10 py-6.5"
-        tabIndex={0}
-        aria-label="Passage text"
-        onMouseUp={pick}
-        onKeyUp={(e) => e.shiftKey && pick()}
-        onScroll={() => setPicked(null)}
-      >
-        {error && <p className="text-danger">{error.message}</p>}
-        {passage && (
-          <>
-            <Heading passage={passage} here={!away} />
-            {bb.run.slice(0, -1).map((n) => (
-              <Earlier key={n} book={book.id} n={n} />
-            ))}
-            {bb.run.length > 1 && <PassageMark n={passage.passage} />}
-            <div ref={textBox}>
-              <Text text={passage.text} />
+    <section aria-label="Passage" className="h-full bg-paper">
+      <Group orientation="vertical" className="h-full" {...split}>
+        <Panel id="reading" minSize={200} className="flex h-full min-h-0 flex-col">
+          {away && (
+            <div className="flex items-center gap-2 bg-away-soft px-4 py-2.5 pl-10 text-away">
+              <span role="status" className="flex-1 text-[14px] font-medium">
+                Viewing passage {viewed}. Your place is {state.passage}.
+                {bb.replyReady && ` ${state.name}’s reply is ready there.`}
+              </span>
+              <Button onClick={bb.returnToPlace}>Return to {state.passage}</Button>
+              <Button kind="away" disabled={locked} onClick={() => bb.setCurrent(viewed)}>
+                Set current
+              </Button>
             </div>
-          </>
-        )}
-      </div>
-      {picked && passage && (
-        <WordPopover bb={bb} book={book.id} passage={passage.passage} picked={picked} onClose={() => setPicked(null)} />
-      )}
-      <Controls bb={bb} total={passage?.total ?? book.passages} locked={locked} />
-      <PassageTabs bb={bb} book={book.id} passage={viewed} />
+          )}
+          <div
+            ref={scroller}
+            className="min-h-0 flex-1 overflow-y-auto px-10 py-6.5"
+            tabIndex={0}
+            aria-label="Passage text"
+            onMouseUp={pick}
+            onKeyUp={(e) => e.shiftKey && pick()}
+            onScroll={() => setPicked(null)}
+          >
+            {error && <p className="text-danger">{error.message}</p>}
+            {passage && (
+              <>
+                <Heading passage={passage} here={!away} />
+                {bb.run.slice(0, -1).map((n) => (
+                  <Earlier key={n} book={book.id} n={n} />
+                ))}
+                {bb.run.length > 1 && <PassageMark n={passage.passage} />}
+                <div ref={textBox}>
+                  <Text text={passage.text} />
+                </div>
+              </>
+            )}
+          </div>
+          {picked && passage && (
+            <WordPopover
+              bb={bb}
+              book={book.id}
+              passage={passage.passage}
+              picked={picked}
+              onClose={() => setPicked(null)}
+            />
+          )}
+          <Controls bb={bb} total={passage?.total ?? book.passages} locked={locked} />
+        </Panel>
+        <Separator
+          aria-label="Resize the passage and its tabs"
+          className="h-px bg-border outline-offset-0 hover:bg-accent data-[separator=active]:bg-accent"
+        />
+        <Panel
+          id="tabs"
+          panelRef={tabsPanel}
+          defaultSize={185}
+          minSize={90}
+          collapsible
+          collapsedSize={TABS_HEADER}
+          onResize={(size) => {
+            const open = !tabsPanel.current?.isCollapsed()
+            setTabsOpen(open)
+            if (open) localStorage.setItem('tabs-height', String(Math.round(size.inPixels)))
+          }}
+          className="h-full"
+        >
+          <PassageTabs
+            bb={bb}
+            book={book.id}
+            passage={viewed}
+            open={tabsOpen}
+            onOpen={(open) => {
+              const panel = tabsPanel.current
+              if (!open) return panel?.collapse()
+              // (after a reload the panel no longer knows the height they had: it's remembered here)
+              const height = Number(localStorage.getItem('tabs-height'))
+              if (height) panel?.resize(height)
+              else panel?.expand()
+            }}
+          />
+        </Panel>
+      </Group>
     </section>
   )
 }
@@ -87,10 +136,13 @@ function Heading({ passage: p, here }: { passage: Passage; here: boolean }) {
       <h1 className="font-book text-title font-semibold">{p.chapter}</h1>
       <p className="mt-1 flex items-center gap-3 text-small text-muted">
         <span>
-          {p.section !== null && `Section ${p.section}/${p.sections}  ·  `}Passage {p.passage}/{p.total}
+          {p.section !== null && `Section ${p.section}/${p.sections}  ·  `}
+          Passage {p.passage}/{p.total}
         </span>
         {here && (
-          <span className="rounded-full bg-accent-soft px-3 py-0.5 text-label font-semibold text-accent">Your place</span>
+          <span className="rounded-full bg-accent-soft px-3 py-0.5 text-label font-semibold text-accent">
+            Your place
+          </span>
         )}
       </p>
     </div>
@@ -99,7 +151,7 @@ function Heading({ passage: p, here }: { passage: Passage; here: boolean }) {
 
 function Text({ text }: { text: string }) {
   return (
-    <div className="max-w-160 space-y-8 font-book text-passage">
+    <div className="max-w-160 space-y-3 font-book text-passage">
       {text.split(/\n\s*\n/).map((para, i) => (
         <p key={i}>{para}</p>
       ))}
@@ -143,8 +195,15 @@ function Controls({ bb, total, locked }: { bb: BookBuddy; total: number; locked:
         </Button>
         <DropdownMenu.Root>
           <DropdownMenu.Trigger asChild>
-            <Button kind="primary" className="rounded-l-none pr-3 pl-1.5" disabled={cannotNext} aria-label="More ways to read on">
-              <span aria-hidden className="text-[10px]">▾</span>
+            <Button
+              kind="primary"
+              className="rounded-l-none pr-3 pl-1.5"
+              disabled={cannotNext}
+              aria-label="More ways to read on"
+            >
+              <span aria-hidden className="text-[10px]">
+                ▾
+              </span>
             </Button>
           </DropdownMenu.Trigger>
           <DropdownMenu.Portal>
@@ -235,7 +294,10 @@ function NoFile({ title, progress, name }: { title: string; progress: string; na
 function NoBook({ bb }: { bb: BookBuddy }) {
   const { books, name } = bb.state!
   return (
-    <section aria-label="Passage" className="flex h-full flex-col items-center justify-center gap-4 bg-paper p-10 text-center">
+    <section
+      aria-label="Passage"
+      className="flex h-full flex-col items-center justify-center gap-4 bg-paper p-10 text-center"
+    >
       <h1 className="font-book text-title font-semibold">
         {books.length ? 'Choose a book to read' : 'Add a book to start reading'}
       </h1>

@@ -54,8 +54,8 @@
   --color-danger-soft: var(--danger-soft);
   --font-sans: 'Onest Variable', sans-serif;
   --font-book: 'Nunito Variable', sans-serif;
-  --text-passage: 19px;
-  --text-passage--line-height: 32px;
+  --text-passage: 16px;
+  --text-passage--line-height: 22px;
   --text-title: 24px;
   --text-title--line-height: 32px;
   --text-dialog: 20px;

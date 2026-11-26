@@ -179,7 +179,7 @@ The original in `ollama/`, and any scheduled nightly job that runs it, keep work
 ```
 
 - The split is draggable and remembered, about 55/45 to start.
-- Words, notes and history belong to a passage, so they sit under it in tabs that can be collapsed.
+- Words, notes and history belong to a passage, so they sit under it in tabs. The line between the passage controls and the tabs can be dragged too, and is remembered. **Hide**, or dragging the line nearly to the bottom, leaves only the tab row; clicking a tab or **Show** brings them back at the height they had.
 - Sections open in a side sheet. Library and Tasks open as dialogs.
 - Light and dark themes. Fonts must cover Cyrillic.
 
