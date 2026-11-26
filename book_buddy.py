@@ -30,8 +30,8 @@ import httpx
 import ollama
 
 CHAT_MODEL = "qwen3:30b-instruct"   # use qwen3:8b if it doesn't fit in RAM
-EMBED_MODEL = "nomic-embed-text"    # for searching passages by meaning; "bge-m3" is better for
-                                    # non-English books (ollama pull bge-m3; books re-index themselves)
+EMBED_MODEL = "bge-m3"              # for searching passages by meaning, in any language (ollama pull
+                                    # bge-m3); books made with another model re-index themselves
 OPTIONS = {"num_ctx": 16384}        # room for tools + notes + passages + history; same on every call
 NAME = "Page"
 USER_COLOR = "\x1b[96m"             # color of the text you type (bright cyan); "" for no color

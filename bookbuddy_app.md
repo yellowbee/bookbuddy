@@ -708,7 +708,7 @@ A passage you're only viewing, your saved words, and your own notes on passages.
 |---|---|
 | Check-ins | The same system prompt, for the book concerned, with 10 recent messages and no tools |
 | Studying, word explanations, condensing | Their own short prompts. A word explanation includes the passage only if the word occurs in it |
-| Book search, importing | Text for the embedding model (`nomic-embed-text`), not the chat model |
+| Book search, importing | Text for the embedding model (`bge-m3`), not the chat model. Books embedded with the earlier `nomic-embed-text` re-index themselves on their first search |
 
 Browsing makes no model requests at all (see [Current passage and browsing](#current-passage-and-browsing)).
 

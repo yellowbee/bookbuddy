@@ -1,8 +1,8 @@
 """The copied engine must behave like the original in ollama/: same terminal output, same requests
 to the model (prompts, tools and tool results included), same data saved.
 
-The plan's two intended changes are first made to a copy of the original (see reference): Page always
-sees the current passage, and Next goes to the passage after it."""
+The intended changes are first made to a copy of the original (see reference): Page always sees the
+current passage, Next goes to the passage after it, and search uses bge-m3 (see japanese_processing.md)."""
 import importlib.util
 import json
 import os
@@ -24,7 +24,7 @@ BOOK = "Chapter 1\n\n" + "\n\n".join(f"Sentence {i} about the sea and the lamp. 
 
 
 def reference(folder):
-    """The original engine with the two intended changes, and nothing else."""
+    """The original engine with the intended changes, and nothing else."""
     s = ORIGINAL.read_text("utf-8")
 
     def sub(old, new):
@@ -55,6 +55,10 @@ def reference(folder):
     sub("Type /next to read from there.", "Type /next to read on.")
     sub("move to the start of section n, then /next to read it",
         "move to the start of section n and show it; /next then reads on")
+    sub('''EMBED_MODEL = "nomic-embed-text"    # for searching passages by meaning; "bge-m3" is better for
+                                    # non-English books (ollama pull bge-m3; books re-index themselves)''',
+        '''EMBED_MODEL = "bge-m3"              # for searching passages by meaning, in any language (ollama pull
+                                    # bge-m3); books made with another model re-index themselves''')
     path = folder / "reference.py"
     path.write_text(s, "utf-8", newline="")
     return path
