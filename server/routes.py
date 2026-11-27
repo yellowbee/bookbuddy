@@ -58,8 +58,8 @@ def state():
                 "next": following + 1 if following < book["passages"] else None}
     job = runner.current
     return {"books": books, "book": book, "passage": passage, "job": job.data() if job else None,
-            "studying": runner.studying(), "ollama": runner.ollama_ok, "name": bb.NAME,
-            "importing": importer.data()}
+            "studying": runner.studying(), "study_about": runner.told_about, "session": bb._session_book,
+            "ollama": runner.ollama_ok, "name": bb.NAME, "importing": importer.data()}
 
 
 @router.get("/events")
@@ -90,10 +90,12 @@ def files():
 def passage(bid: int, n: int):
     check_passage(bid, n)
     p = bb.passage_data(bid, n - 1)
-    sections = bb.q("SELECT COUNT(*) FROM sections WHERE book_id=?", (bid,))[0][0]
+    rows = bb.sections_data(bid)
+    # the section's label from studying it (None until it's studied, or ahead of you in spoiler-safe mode)
+    label = rows[p["section"]]["label"] if p["section"] is not None else None
     return {"book_id": bid, "book": p["book"], "passage": n, "total": p["total"], "chapter": p["chapter"],
-            "section": None if p["section"] is None else p["section"] + 1, "sections": sections,
-            "text": p["text"]}
+            "section": None if p["section"] is None else p["section"] + 1, "sections": len(rows),
+            "label": label, "text": p["text"]}
 
 
 @router.get("/books/{bid}/search")
@@ -295,9 +297,41 @@ def activity(body: Activity):
         job.typed = True   # /next then leaves the opener out
     if bb._session_book is not None:
         bb.end_session_by_key()
+        bus.publish("session", book_id=None)
+        bus.publish("notice", text="Study session stopped because you started typing. "
+                                   "Choose Study book to continue it.", kind="status")
     else:
         bb.interrupt_study()   # (not a section that Next or Set current is waiting for)
     return {}
+
+
+@router.post("/study")
+def study():
+    """Study book: study the current book nonstop, section after section, until it's done (and its
+    reader's guide is written). Typing in the message box stops it (see activity), as does Stop study."""
+    bid, _ = here()
+    if bid is None:
+        refuse(400, "bad", "There's no current book.")
+    if not runner.ollama_ok:
+        refuse(409, "ollama", f"Ollama isn't running, so {bb.NAME} can't study.")
+    bb.start_session(str(bid))
+    if bb._session_book is None:   # nothing to study
+        title = bb.q("SELECT title FROM books WHERE id=?", (bid,))[0][0]
+        if not bb.q("SELECT 1 FROM sections WHERE book_id=?", (bid,)):
+            refuse(409, "nothing", f"“{title}” has no file, so there's nothing to study.")
+        refuse(409, "nothing", f"“{title}” is already fully studied.")
+    bus.publish("session", book_id=bid)   # (main.watch_study tells when it ends by itself)
+    return {"session": bid}
+
+
+@router.delete("/study")
+def stop_study():
+    """Stop study: end the study session, and the section it's on."""
+    bb.stop_session()
+    bb.touch()   # the usual studying of your section waits as after any input, not starting again at once
+    bb.interrupt_study()   # (not a section that Next or Set current waits for)
+    bus.publish("session", book_id=None)
+    return {"session": None}
 
 
 @router.post("/ollama/check")

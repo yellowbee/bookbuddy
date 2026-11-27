@@ -474,12 +474,16 @@ BACK_MATTER_RE = re.compile(
     r"|(список )?литературы?|благодарности|содержание|оглавление"
     r"|注|訳注|原注|参考文献|索引|目次|謝辞", re.I)
 # Japanese books (see japanese_processing.md): 第一章, 第1章, 第二部; a line with only a number, as in
-# 坊っちゃん; and named openings and endings. 部, 編 and 巻 are parts that hold chapters.
+# 坊っちゃん; and named openings and endings. 部, 編 and 巻 are parts that hold chapters, and a 章
+# holds the numbered scenes after it (第一章 › １). A bare number is a heading only on its own or
+# before a space or a dot: "１、１と回した後…" starts a sentence.
 JA_NUMBER = "0-9０-９一二三四五六七八九十百千〇零壱弐参"
-JA_CHAPTER_RE = re.compile(rf"^(第[{JA_NUMBER}]+[章部編巻話回節幕]|[{JA_NUMBER}]{{1,4}}|序章|終章|序|"
-                           r"プロローグ|エピローグ|まえがき|はじめに|あとがき|おわりに|解説|目次)([\s　.．、]|$)")
-JA_PART_RE = re.compile(rf"^第[{JA_NUMBER}]+([部編巻])")
-JA_PART_RANK = {"巻": 0, "編": 1, "部": 2}
+JA_CHAPTER_RE = re.compile(rf"^((第[{JA_NUMBER}]+[章部編巻話回節幕]|序章|終章|序|プロローグ|エピローグ|まえがき|"
+                           rf"はじめに|あとがき|おわりに|解説|目次)([\s　.．、]|$)|[{JA_NUMBER}]{{1,4}}([\s　.．]|$))")
+JA_PART_RE = re.compile(rf"^第[{JA_NUMBER}]+([部編巻章])")
+JA_PART_RANK = {"巻": 0, "編": 1, "部": 2, "章": 3}
+JA_SCENE_RE = re.compile(rf"^(第[{JA_NUMBER}]+[話回節幕]|[{JA_NUMBER}]{{1,4}}([\s　.．]|$))")   # inside a 章
+JA_SPACED_RE = re.compile(rf"^第[ {JA_NUMBER}]+[章部編巻話回節幕]")   # "第 一 章", as some books print it
 JA_CHARS_PER_WORD = 2.3   # Japanese has no spaces: about this many characters read like one English word
 
 def is_back_matter(chapter):
@@ -528,14 +532,15 @@ def read_pdf(path):
         elif d == 1:
             starts.setdefault(page, f"{parent}{CH_SEP}{title}" if parent else title)
 
-    # Drop running headers/footers (lines repeated on many pages) and bare page numbers.
+    # Drop page numbers, running headers/footers (lines repeated on many pages) and other bare numbers.
+    pages, numbered = drop_page_numbers(pages)
     counts = Counter(l.strip() for lines in pages for l in set(lines) if l.strip())
     repeated = {l for l, n in counts.items() if len(pages) >= 5 and n > len(pages) * 0.3}
     lengths = sorted(len(l.strip()) for lines in pages for l in lines if l.strip())
     typical = lengths[len(lengths) // 2] if lengths else 60   # median line length
 
     if detect_language("".join("".join(lines) for lines in pages[:30])) == "Japanese":
-        return japanese_pdf_text(pages, starts, repeated, typical)
+        return japanese_pdf_text(pages, starts, repeated, typical, numbered)
     out = []
     for i, lines in enumerate(pages):
         if i in starts:
@@ -553,22 +558,53 @@ def read_pdf(path):
     text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)   # re-join hyphenated words
     return text
 
-def japanese_pdf_text(pages, starts, repeated, typical):
+PAGE_LABEL_RE = re.compile(r"\D{0,4}?(\d{1,4})\D{0,4}")   # "12", "- 12 -", "p. 12", "第 12 页"
+
+def drop_page_numbers(pages):
+    """The pages without their printed page numbers: short lines near a page's top or bottom with
+    one number that goes up with the page ("12", "- 12 -", "第 12 页"). A number that doesn't, such
+    as a scene number (１, ２, … under 第一章), stays. Returns (pages, whether numbers were found)."""
+    def labels(i, lines):   # line index -> the number's offset from the page index
+        near = [k for k, l in enumerate(lines) if l.strip()]
+        return {k: int(m.group(1)) - i for k in near[:3] + near[-3:]
+                if (m := PAGE_LABEL_RE.fullmatch(lines[k].strip()))}
+    offsets = Counter(o for i, lines in enumerate(pages) for o in set(labels(i, lines).values()))
+    if not offsets or offsets.most_common(1)[0][1] < max(3, len(pages) * 0.5):
+        return pages, False
+    off, out = offsets.most_common(1)[0][0], []
+    for i, lines in enumerate(pages):
+        near = [k for k, l in enumerate(lines) if l.strip()]
+        found = [k for k, o in labels(i, lines).items() if o == off]
+        # one page number per page: the line nearest the top or bottom (not "１" under a heading)
+        drop = min(found, key=lambda k: min(near.index(k), len(near) - 1 - near.index(k)), default=None)
+        out.append([l for k, l in enumerate(lines) if k != drop])
+    return out, True
+
+def japanese_pdf_text(pages, starts, repeated, typical, numbered=False):
     """A Japanese PDF's text, one paragraph per line. Its printed lines are joined back into
     paragraphs, without spaces: a paragraph starts with an indent (　) or an opening quote, or after
-    a short line that ends a sentence."""
+    a short line that ends a sentence. Aozora notes (［＃…］) and rules (-----) on a line of their
+    own stay on their own, so the headings between them do too. numbered: the page numbers are gone
+    already (see drop_page_numbers), so a line with only a number is a heading; otherwise it's taken
+    for a page number when it's a page's first or last line."""
     out, ended = [], True
     for i, lines in enumerate(pages):
         if i in starts:
             out.append(f"\n{HEADING}{starts[i]}")
             ended = True
-        for line in lines:
+        near = [k for k, l in enumerate(lines) if l.strip()]
+        edges = set(near[:1] + near[-1:]) if not numbered else set()
+        for k, line in enumerate(lines):
             line = line.replace("﻿", "").rstrip()
             s = re.sub(r"(?<=[^\x00-\x7f]) +(?=[^\x00-\x7f])", "", line.strip())   # "それ は" -> "それは"
-            if not s or s in repeated or s.isdigit():
+            if not s or s in repeated or (s.isdigit() and k in edges):
                 continue
             if i in starts and s == starts[i].split(CH_SEP)[-1]:
                 continue   # the chapter title printed on the page; already added as a heading
+            if re.fullmatch(r"(［＃[^］]*］)+|-{20,}", s):
+                out.append("\n" + s)
+                ended = True
+                continue
             new = ended or line.lstrip(" \t").startswith(("　", "「", "『", "（", "―"))
             out.append(("\n" if new else "") + s)
             ended = len(s) < typical * 0.8 and s[-1] in "。」』！？…）"
@@ -677,18 +713,23 @@ def split_book(raw):
             flush()
             chapter = para[len(HEADING.strip()):].strip() or chapter
             continue
-        if japanese and len(para) < 40 and JA_CHAPTER_RE.match(para):
+        if japanese:
+            para = JA_SPACED_RE.sub(lambda m: m.group().replace(" ", ""), para)   # "第 一 章" -> "第一章"
+        if japanese and len(para) < 40 and "。" not in para and JA_CHAPTER_RE.match(para):
             flush()
             m = JA_PART_RE.match(para)
-            if m:   # 第一部: replaces parts at its level and below
+            if m:   # 第一部, 第一章: replaces parts at its level and below
                 rank = JA_PART_RANK[m.group(1)]
                 parts_open = {r: h for r, h in parts_open.items() if r < rank}
                 parts_open[rank] = para
                 chapter = CH_SEP.join(h for _, h in sorted(parts_open.items()))
             else:
+                if not JA_SCENE_RE.match(para):   # 終章, あとがき: beside the chapters, not inside one
+                    parts_open = {r: h for r, h in parts_open.items() if r < JA_PART_RANK["章"]}
                 chapter = CH_SEP.join([h for _, h in sorted(parts_open.items())] + [para])
             continue
-        if len(para) < 80 and CHAPTER_RE.match(para):
+        # (not a sentence that starts with such a word: "Книга основана на реальных событиях.")
+        if len(para) < 80 and CHAPTER_RE.match(para) and not (len(para.split()) >= 4 and para[-1] in ".!?…"):
             flush()
             m = PART_RE.match(para)
             if m:   # "Том первый" / "Часть вторая": replaces parts at its level and below
@@ -765,14 +806,17 @@ study_busy = threading.Event()   # set only while a background study request is 
 _study_wait = True               # pause studying while the user is chatting (off for the nightly job)
 _study_cancel = threading.Event()
 _study_http = None               # connection of the running study request, so chat can cut it
+study_about = None               # what the running study request is for, while study_busy is set:
+                                 # {"book_id", "section", "chapter"} or {"book_id", "guide": True}
 
 class StudyInterrupted(Exception):
     """A background study request was cancelled because the user started chatting."""
 
-def study_ask(prompt, format=None, what=None):
+def study_ask(prompt, format=None, what=None, about=None):
     """A model call for background studying (the study loop decides when a step may start).
-    interrupt_study() cancels it mid-request, so the user never waits behind it."""
-    global _study_http
+    interrupt_study() cancels it mid-request, so the user never waits behind it. about says what
+    it's for (see study_about), for a UI to show."""
+    global _study_http, study_about
     if _study_wait and not _protect and (_chat_busy or _typed or _last_key > _step_started):
         raise StudyInterrupted   # the user started typing since this step began
     if what and _study_wait and _announce:   # replaces the "You:" prompt while it studies
@@ -784,6 +828,7 @@ def study_ask(prompt, format=None, what=None):
     if format:
         body["format"] = format
     parts = []
+    study_about = about
     study_busy.set()
     try:
         off = lambda: _study_cancel.is_set() or (_on_target and _target_off.is_set())
@@ -811,6 +856,7 @@ def study_ask(prompt, format=None, what=None):
     finally:
         _study_http = None
         study_busy.clear()
+        study_about = None
     return "".join(parts).strip()
 
 def interrupt_study():
@@ -936,7 +982,8 @@ def study_section(bid, idx, start, end, chapter, call=None):
     text = "\n\n".join(t for (t,) in q("SELECT text FROM passages WHERE book_id=? AND idx "
                                        "BETWEEN ? AND ? ORDER BY idx", (bid, start, end)))
     shown = chapter.rsplit(CH_SEP, 1)[-1]
-    kw = {"what": f"section {idx + 1} ({shown}) of #{bid} '{title}'"} if call is study_ask else {}
+    kw = {"what": f"section {idx + 1} ({shown}) of #{bid} '{title}'",
+          "about": {"book_id": bid, "section": idx + 1, "chapter": shown}} if call is study_ask else {}
     out = json.loads(call(f"""You are reading '{title}' closely so you can discuss it with a friend later.
 Your notes on the part just before this (for context):
 {chr(10).join(n for (n,) in reversed(prev)) or '(this is the start of the book)'}
@@ -1043,7 +1090,7 @@ concepts and how they build on each other, and where the book ends up (its concl
     overview = study_ask(f"""From these notes on '{title}', {brief}
 
 NOTES:
-{chr(10).join(notes)}""", what=f"the reader's guide for '{title}'")
+{chr(10).join(notes)}""", what=f"the reader's guide for '{title}'", about={"book_id": bid, "guide": True})
     q("UPDATE books SET overview=? WHERE id=?", (overview or "(no guide written)", bid))
 
 STUDY_STEPS = [   # in order; each query re-runs every time, so a cancelled step is retried later

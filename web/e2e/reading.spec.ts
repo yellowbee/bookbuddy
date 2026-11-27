@@ -36,6 +36,7 @@ test.beforeEach(async ({ page, request }) => {
 
 test('opens at your place, with its words, notes and discussion', async ({ page }) => {
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Part I › Chapter 1')
+  await expect(page.getByRole('heading', { level: 2, name: 'Lighting the lamp' })).toBeVisible() // its section's label
   await expect(page.getByText('Section 2/5 · Passage 3/7')).toBeVisible()
   await expect(page.getByRole('tab', { name: 'Words 2' })).toBeVisible()
   await expect(page.getByText('(light, verb) To start burning.')).toBeVisible()

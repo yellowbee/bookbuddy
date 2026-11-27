@@ -39,10 +39,17 @@ export interface AppState {
   passage: number | null // the current passage: the user's place
   job: Job | null
   studying: boolean
+  study_about: StudyAbout | null // what that studying is for
+  session: number | null // the book a study session (Study book) is studying, if any
   ollama: boolean
   name: string
   importing: Importing | null
 }
+
+/** What background studying is working on: a section (numbered from 1), or a book's reader's guide. */
+export type StudyAbout =
+  | { book_id: number; section: number; chapter: string; guide?: undefined }
+  | { book_id: number; guide: true }
 
 /** A book being imported from the Library: reading the file, indexing its passages, then saving. */
 export interface Importing {
@@ -68,6 +75,7 @@ export interface Passage {
   chapter: string
   section: number | null
   sections: number
+  label: string | null // the section's label from studying it; null until then
   text: string
 }
 
@@ -146,7 +154,8 @@ export type ServerEvent =
     }
   | { type: 'token'; id: number; at: number; text: string }
   | { type: 'place'; book_id: number | null; passage: number | null; shown: number[] }
-  | { type: 'study'; studying: boolean }
+  | { type: 'study'; studying: boolean; about: StudyAbout | null }
+  | { type: 'session'; book_id: number | null }
   | { type: 'ollama'; ok: boolean }
   | { type: 'notice'; text: string; kind: string }
   | { type: 'changed' }
@@ -220,6 +229,9 @@ export const api = {
   cancel: (job: number) => post<{ stopped: boolean }>(`/jobs/${job}/cancel`),
   activity: (draft: boolean) => post<object>('/activity', { draft }),
   checkOllama: () => post<{ ok: boolean }>('/ollama/check'),
+  /** Study book (on) or Stop study. */
+  study: (on: boolean) =>
+    on ? post<{ session: number }>('/study') : request<{ session: null }>('/study', { method: 'DELETE' }),
 }
 
 /** Whether a job is explaining this word now (its `what` reads "Explaining 1/2: word"). */

@@ -39,6 +39,8 @@ function List({ bb, book, title }: { bb: BookBuddy; book: number; title: string 
     staleTime: 0,
   })
   const rows = data ?? []
+  const about = bb.state?.studying ? bb.state.study_about : null
+  const studying = about && !about.guide && about.book_id === book ? about.section : null // being studied now
   const studied = rows.filter((r) => r.state === 'studied' || r.state === 'hidden').length
   const studyable = rows.filter((r) => r.state !== 'back_matter').length
   const hidden = rows.some((r) => r.state === 'hidden')
@@ -73,6 +75,7 @@ function List({ bb, book, title }: { bb: BookBuddy; book: number; title: string 
                   <li key={r.section}>
                     <Row
                       r={r}
+                      studying={r.section === studying}
                       onChoose={() => {
                         bb.view(r.start)
                         bb.openSections(false)
@@ -101,7 +104,7 @@ function List({ bb, book, title }: { bb: BookBuddy; book: number; title: string 
   )
 }
 
-function Row({ r, onChoose }: { r: Section; onChoose: () => void }) {
+function Row({ r, studying, onChoose }: { r: Section; studying: boolean; onChoose: () => void }) {
   const passages = r.start === r.end ? `passage ${r.start}` : `passages ${r.start}–${r.end}`
   const label =
     r.state === 'studied' ? (r.label ?? 'Label coming') : r.state === 'hidden' ? 'Ahead of you: label hidden' : null
@@ -124,8 +127,14 @@ function Row({ r, onChoose }: { r: Section; onChoose: () => void }) {
         </span>
       </span>
       <span className={`shrink-0 text-small ${r.state === 'unstudied' ? 'text-accent' : 'text-muted'}`}>
-        {r.state === 'studied' || r.state === 'hidden' ? '✓ ' : ''}
-        {STATES[r.state]}
+        {studying ? (
+          <span className="font-semibold">Studying now…</span>
+        ) : (
+          <>
+            {r.state === 'studied' || r.state === 'hidden' ? '✓ ' : ''}
+            {STATES[r.state]}
+          </>
+        )}
       </span>
     </button>
   )

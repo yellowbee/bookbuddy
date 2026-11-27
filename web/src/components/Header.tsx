@@ -1,10 +1,38 @@
 import { DropdownMenu } from 'radix-ui'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { BookBuddy } from '../useBookBuddy'
 import { currentTheme, setTheme } from '../theme'
 import { Button, floating, menuItem } from './ui'
 
 const LATER = 'Not available in the browser yet'
+
+/** "Studying section 5/56 · Глава 3", with the book's title if it isn't the current one; null if
+ * the server hasn't said what is being studied. */
+function studyStatus({ state }: BookBuddy) {
+  const about = state?.studying ? state.study_about : null
+  if (!about) return null
+  const book = state?.books.find((b) => b.id === about.book_id)
+  const of = about.book_id !== state?.book?.id && book ? ` of “${book.title}”` : ''
+  if (about.guide) return `Writing the reader’s guide${of ? ` for “${book!.title}”` : ''}`
+  return `Studying section ${about.section}${book?.sections ? `/${book.sections}` : ''}${of} · ${about.chapter}`
+}
+
+/** Dots that run while something is being studied: ".", "..", "...". In a slot as wide as "...", so
+ * the status beside them doesn't move. A steady "…" if the system asks for less motion. */
+function RunningDots() {
+  const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  const [n, setN] = useState(1)
+  useEffect(() => {
+    if (still) return
+    const timer = setInterval(() => setN((k) => (k % 3) + 1), 500)
+    return () => clearInterval(timer)
+  }, [still])
+  return (
+    <span aria-hidden className="inline-block w-[3ch] shrink-0 text-left">
+      {still ? '…' : '.'.repeat(n)}
+    </span>
+  )
+}
 
 export function Header({ bb }: { bb: BookBuddy }) {
   const { state, connected } = bb
@@ -13,10 +41,12 @@ export function Header({ bb }: { bb: BookBuddy }) {
   const job = state?.job
   const name = state?.name ?? 'Page'
   const importing = state?.importing
+  const session = state?.session ?? null // the book a study session is studying
+  const studying = connected && (job?.phase === 'studying' || (!job && !!state?.studying))
   const status = !connected
     ? 'Offline'
-    : job?.phase === 'studying' || (!job && state?.studying)
-      ? `Studying ${job?.what.split(' (')[0] ?? ''}`.trim()
+    : studying
+      ? studyStatus(bb) ?? `Studying ${job?.what.split(' (')[0] ?? ''}`.trim()
       : job
         ? job.phase === 'replying'
           ? `${name} is replying`
@@ -95,12 +125,31 @@ export function Header({ bb }: { bb: BookBuddy }) {
           )}
         </span>
       )}
-      <span role="status" className={`text-small whitespace-nowrap ${busy ? 'text-accent' : 'text-muted'}`}>
-        {status}
+      <span role="status" title={status} className={`flex max-w-110 text-small ${busy ? 'text-accent' : 'text-muted'}`}>
+        <span className="truncate">{status}</span>
+        {studying && <RunningDots />}
       </span>
-      <Button disabled title={LATER}>
-        Study book
-      </Button>
+      {session !== null ? (
+        <Button
+          disabled={!connected}
+          title={`Stop studying “${state?.books.find((b) => b.id === session)?.title ?? 'the book'}”`}
+          onClick={() => bb.study(false)}
+        >
+          Stop study
+        </Button>
+      ) : (
+        <Button
+          disabled={!connected || !state?.book?.passages || state.ollama === false}
+          title={
+            state?.book && !state.book.passages
+              ? 'This book has no file, so there’s nothing to study'
+              : `Study the whole book now, section after section, until it’s done. Typing a message stops it.`
+          }
+          onClick={() => bb.study(true)}
+        >
+          Study book
+        </Button>
+      )}
       <Button kind="ghost" disabled title={LATER}>
         Help
       </Button>

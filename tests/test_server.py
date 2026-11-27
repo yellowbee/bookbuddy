@@ -100,6 +100,8 @@ def test_passage(srv):
     p = srv.http.get("/api/books/1/passages/4").json()
     assert (p["passage"], p["total"], p["section"], p["sections"]) == (4, 7, 3, 5)
     assert p["chapter"] == "Part I › Chapter 2" and "\n\n" in p["text"]
+    assert p["label"] is None   # section 3 isn't studied yet
+    assert srv.http.get("/api/books/1/passages/3").json()["label"] == "Lighting the lamp"
     assert len(srv.http.get("/api/books/1/passages/3/words").json()) == 2
     assert len(srv.http.get("/api/books/1/passages/3/notes").json()) == 1
     for bad in ("/api/books/1/passages/8", "/api/books/1/passages/0", "/api/books/9/passages/1",
@@ -149,6 +151,12 @@ def test_sections(srv):
     assert [r["here"] for r in rows] == [False, True, False, False, False]   # passage 3 is in section 2
     assert srv.http.get("/api/books/3/sections").json() == []                # a paper book
     assert srv.http.get("/api/books/9/sections").status_code == 404
+
+
+def test_a_sentence_starting_with_book_is_not_a_part(srv):
+    raw = "Книга основана на реальных событиях.\n\nГлава 1\n\nТекст первой главы.\n\nГлава 2\n\nТекст."
+    assert [c for c, _ in srv.bb.split_book(raw)] == ["Opening", "Глава 1", "Глава 2"]
+    assert [c for c, _ in srv.bb.split_book("Книга первая\n\nГлава 1\n\nТекст.")] == ["Книга первая › Глава 1"]
 
 
 def test_browsing_never_involves_the_model_or_changes_anything(srv):
@@ -308,6 +316,47 @@ def test_set_current_studies_the_section_first(srv):
     srv.http.post("/api/activity", json={"draft": True})   # typing doesn't cancel it
     idle(srv)
     assert srv.bb.sections_data(1)[3]["state"] == "studied"
+
+
+def test_study_book_studies_it_all_then_stops(srv):
+    r = srv.http.post("/api/study")
+    assert r.json() == {"session": 1} and state(srv)["session"] == 1
+    wait_for(lambda: state(srv)["session"] is None, 20)   # done with the book: the session ends
+    assert [s["state"] for s in srv.bb.sections_data(1)] == ["studied"] * 4 + ["back_matter"]
+    assert srv.bb.q("SELECT overview FROM books WHERE id=1")[0][0]   # and its reader's guide
+    wait_for(lambda: {"type": "session", "book_id": None} in srv.events)
+    assert any(e["type"] == "notice" and e["text"].startswith("Study session done: “") for e in srv.events)
+    r = srv.http.post("/api/study")   # nothing left
+    assert r.status_code == 409 and "already fully studied" in r.json()["detail"]["text"]
+
+
+def test_stop_study(srv):
+    srv.fake.study_delay = 30
+    srv.http.post("/api/study")
+    wait_for(lambda: srv.bb.study_busy.is_set())
+    about = {"book_id": 1, "section": 3, "chapter": "Chapter 2"}   # what's being studied
+    wait_for(lambda: {"type": "study", "studying": True, "about": about} in srv.events)
+    assert state(srv)["studying"] and state(srv)["study_about"] == about
+    assert srv.http.delete("/api/study").json() == {"session": None}
+    assert state(srv)["session"] is None and {"type": "session", "book_id": None} in srv.events
+    wait_for(lambda: not srv.bb.study_busy.is_set())   # the section it was on stops too
+    assert srv.bb.sections_data(1)[2]["state"] == "unstudied"
+
+
+def test_typing_stops_study_book(srv):
+    srv.fake.study_delay = 30
+    srv.http.post("/api/study")
+    wait_for(lambda: srv.bb.study_busy.is_set())
+    srv.http.post("/api/activity", json={"draft": True})
+    assert state(srv)["session"] is None
+    wait_for(lambda: not srv.bb.study_busy.is_set())   # the running section was cancelled
+    assert any(e["type"] == "notice" and "you started typing" in e["text"] for e in srv.events)
+
+
+def test_study_book_needs_a_file(srv):
+    done(srv, "/books/3/current")   # a paper book
+    r = srv.http.post("/api/study")
+    assert r.status_code == 409 and "no file" in r.json()["detail"]["text"] and state(srv)["session"] is None
 
 
 def test_cancel_studying(srv):

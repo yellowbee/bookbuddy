@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { App } from './App'
 import { cleanSelection } from './components/WordPopover'
 import { addToken } from './useBookBuddy'
+import { chapterTitle } from './components/PassageArea'
 
 // The server, as far as these tests need it. (The main flows run for real in e2e/.)
 const book = {
@@ -40,8 +41,14 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     const path = url.replace('/api', '')
+    if (init?.method === 'DELETE') {
+      posts.push({ path: `DELETE ${path}`, body: null })
+      return Response.json({ session: null })
+    }
     if (init?.method === 'POST') {
-      posts.push({ path, body: JSON.parse(String(init.body)) })
+      const body = JSON.parse(String(init.body))
+      posts.push({ path, body })
+      if (path === '/study') return Response.json({ session: 1 })
       return Response.json({ job: 1 })
     }
     if (path === '/state') return Response.json(state)
@@ -65,7 +72,7 @@ beforeEach(() => {
     }
     if (/words|notes/.test(path)) return Response.json([])
     const n = Number(path.split('/').at(-1))
-    return Response.json({ book_id: 1, book: 'The Lamp', passage: n, total: 7, chapter: 'One', section: 1, sections: 2, text: `Text ${n}` })
+    return Response.json({ book_id: 1, book: 'The Lamp', passage: n, total: 7, chapter: 'One', section: 1, sections: 2, label: n === 4 ? 'The storm' : null, text: `Text ${n}` })
   })
 })
 afterEach(() => {
@@ -91,6 +98,14 @@ const job = {
   id: 1, kind: 'input', phase: 'replying', what: '', book_id: 1, passage: 3, from_book: 1, from_passage: 3,
   user_text: 'hi', text: '', last_message: 5, seconds: 0,
 }
+
+test('a scene number under a chapter shows as the study section', () => {
+  expect(chapterTitle('第一章 › ５', 7)).toBe('第一章 › S7')
+  expect(chapterTitle('第十三章 › 10', 128)).toBe('第十三章 › S128')
+  expect(chapterTitle('Part I › Chapter 1', 2)).toBe('Part I › Chapter 1') // a named chapter stays
+  expect(chapterTitle('３', 3)).toBe('３') // a bare number with nothing above it is the chapter
+  expect(chapterTitle('Opening', 1)).toBe('')
+})
 
 test('pieces of a reply', () => {
   expect(addToken('ab', 2, 'c')).toBe('abc')
@@ -187,11 +202,52 @@ test('the sections, and viewing one', async () => {
   expect(posts).toEqual([])
 })
 
+test("the chapter is the title, and a studied section's label is under it", async () => {
+  await show()
+  const area = screen.getByRole('region', { name: 'Passage' })
+  expect(within(area).getByRole('heading', { level: 1 }).textContent).toBe('One')
+  expect(within(area).queryByRole('heading', { level: 2 })).toBeNull() // not studied: no label yet
+  await userEvent.click(screen.getByRole('button', { name: 'Forward' }))
+  await screen.findByText('Text 4')
+  expect(within(area).getByRole('heading', { level: 1 }).textContent).toBe('One')
+  expect(within(area).getByRole('heading', { level: 2 }).textContent).toBe('The storm')
+})
+
+test('Study book starts a study session; Stop study stops it', async () => {
+  state = { ...state, session: null }
+  await show()
+  await userEvent.click(screen.getByRole('button', { name: 'Study book' }))
+  expect(posts.at(-1)).toEqual({ path: '/study', body: {} })
+  await userEvent.click(await screen.findByRole('button', { name: 'Stop study' }))
+  expect(posts.at(-1)).toEqual({ path: 'DELETE /study', body: null })
+  await screen.findByRole('button', { name: 'Study book' })
+  act(() => source.emit({ type: 'session', book_id: 1 })) // started elsewhere, e.g. another tab
+  await screen.findByRole('button', { name: 'Stop study' })
+  act(() => source.emit({ type: 'session', book_id: null })) // done with the book, or you typed
+  await screen.findByRole('button', { name: 'Study book' })
+})
+
+test('while studying, the header and the Sections list say which section', async () => {
+  await show()
+  act(() => source.emit({ type: 'study', studying: true, about: { book_id: 1, section: 3, chapter: 'Chapter 2' } }))
+  const status = (await screen.findByText('Studying section 3/2 · Chapter 2')).closest('[role=status]')!
+  expect(status.textContent).toBe('Studying section 3/2 · Chapter 2.')
+  await waitFor(() => expect(status.textContent).toBe('Studying section 3/2 · Chapter 2..')) // the dots run
+  await userEvent.click(screen.getByRole('button', { name: 'Sections' }))
+  const row = (await screen.findAllByRole('button', { name: /^S3/ }))[0]
+  expect(row.textContent).toContain('Studying now…')
+  act(() => source.emit({ type: 'study', studying: true, about: { book_id: 1, guide: true } }))
+  expect(await screen.findByText('Writing the reader’s guide')).toBeTruthy()
+  act(() => source.emit({ type: 'study', studying: false, about: null }))
+  expect(await screen.findByText('Page: idle')).toBeTruthy()
+})
+
 test('a paper book has no sections to show', async () => {
   const paper = { ...book, passages: 0, sections: 0, studied: 0 }
   state = { ...state, books: [paper], book: paper, passage: null }
   await show()
   expect(screen.getByRole('button', { name: 'Sections' }).hasAttribute('disabled')).toBe(true)
+  expect(screen.getByRole('button', { name: 'Study book' }).hasAttribute('disabled')).toBe(true)
 })
 
 test('a typed command does not ask about going back', async () => {

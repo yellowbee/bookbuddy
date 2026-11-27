@@ -118,8 +118,14 @@ export function useBookBuddy(onRestore: (text: string) => void) {
           void refresh()
           break
         case 'study':
-          patch(() => ({ studying: e.studying }))
-          if (!e.studying) void qc.invalidateQueries({ queryKey: ['sections'] }) // a section may be done
+          patch(() => ({ studying: e.studying, study_about: e.about }))
+          // Studying ended or moved on, so a section may be done: its label shows in the Sections
+          // list and above its passages.
+          void qc.invalidateQueries({ queryKey: ['sections'] })
+          void qc.invalidateQueries({ queryKey: ['passage'] })
+          break
+        case 'session':
+          patch(() => ({ session: e.book_id }))
           break
         case 'ollama':
           patch(() => ({ ollama: e.ok }))
@@ -194,6 +200,12 @@ export function useBookBuddy(onRestore: (text: string) => void) {
     cancelImport: () => api.cancelImport().catch((e: Error) => notify(e.message)),
     stop: (job: number) => api.cancel(job).catch((e: Error) => notify(e.message)),
     checkOllama: () => api.checkOllama().catch((e: Error) => notify(e.message)),
+    /** Study book: study the current book nonstop until it's done; or Stop study. */
+    study: (on: boolean) =>
+      api
+        .study(on)
+        .then(({ session }) => patch(() => ({ session })))
+        .catch((e: Error) => notify(e.message)),
   }
 }
 

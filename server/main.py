@@ -22,10 +22,15 @@ CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' dat
 
 
 def watch_study(stop):
-    """Tell the browser when studying starts and ends (whatever it was last told, here or in /state)."""
+    """Tell the browser when studying starts and ends (whatever it was last told, here or in /state),
+    and when a study session starts or ends (started or stopped here, or done with its book)."""
+    session = bb._session_book
     while not stop.wait(0.5):
-        if runner.told_studying != bb.study_busy.is_set():
-            bus.publish("study", studying=runner.studying())
+        if runner.study_changed():   # started, ended, or moved on to the next section
+            bus.publish("study", studying=runner.studying(), about=runner.told_about)
+        if bb._session_book != session:
+            session = bb._session_book
+            bus.publish("session", book_id=session)
 
 
 @asynccontextmanager

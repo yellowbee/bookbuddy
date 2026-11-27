@@ -596,7 +596,7 @@ How Phase 2 settled some details:
 - **A book you haven't started:** its first passage shows as your place, and the button says **Start reading**. It shows that first passage again with a discussion, so nothing is skipped.
 - **`/jump` and Page moving you** now show the passage, in the terminal too, because Next continues after it.
 - **If the model fails before any word appears**, your message comes back to the message box, as with Stop.
-- **Not active yet:** Sections, Library, Tasks, Study book and Help in the header. Words, notes and history are shown but can't be changed. Of the typed commands, `/next`, `/jump`, `/switch`, `/books`, `/sections` and `/tasks` work. Check-ins, importing from the UI and idle studying at startup come with Phase 4.
+- **Not active yet:** Library, Tasks and Help in the header. Words, notes and history are shown but can't be changed. Of the typed commands, `/next`, `/jump`, `/switch`, `/books`, `/sections` and `/tasks` work. Check-ins, importing from the UI and idle studying at startup come with Phase 4.
 
 ### Phase 3: All commands
 

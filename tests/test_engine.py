@@ -449,3 +449,30 @@ def test_japanese_pdf_lines_become_paragraphs(bb):
         "しかし、自転車の持ち主が間違いなく証言することがある。それは、盗まれた場所だ。"]
     parts = bb.split_book(text)
     assert [c for c, _ in parts] == ["１章"]   # the title page alone isn't a passage
+
+
+def test_page_numbers_go_and_scene_numbers_stay(bb):
+    """Page numbers go up with the page ("第 12 页" here); a scene number (１, ２) stays (drop_page_numbers)."""
+    pages = [["白夜行", "本文", "１", "本文", f"第 {i + 1} 页"] for i in range(6)]
+    pages[3][-2] = "４"   # a scene number just above the page number
+    cleaned, numbered = bb.drop_page_numbers(pages)
+    assert numbered and cleaned[0] == ["白夜行", "本文", "１", "本文"] and cleaned[3][-1] == "４"
+    few = [["本文", "１"], ["本文", "２"]]   # too few pages to tell
+    assert bb.drop_page_numbers(few) == (few, False)
+
+
+def test_an_aozora_pdf_keeps_its_headings(bb):
+    """An Aozora text printed to PDF: headings between ［＃…］ notes stay on their own lines, and a
+    章 holds the numbered scenes after it. A sentence starting "１、" isn't a heading."""
+    first = "　近鉄布施駅を出て、線路脇を西に向かって歩きだした。十月だというのにひどく蒸し暑い。" * 6
+    pages = [["白夜行", "-" * 30, "【テキスト中に現れる記号について】", "-" * 30,
+              "［＃ここから３字下げ］", "第　一　章", "［＃ここで字下げ終わり］",
+              "［＃ここから７字下げ］", "１", "［＃ここで字下げ終わり］", first,
+              "　１、１と回した後、迷いつつも０の穴に人差し指を入れた。その時だっ", "た。",
+              "［＃ここから７字下げ］", "２", "［＃ここで字下げ終わり］", first,
+              "　あとがき", first]]
+    import japanese
+    text = japanese.clean_aozora(bb.japanese_pdf_text(pages, {}, set(), 40, numbered=True), bb.HEADING, bb.CH_SEP)
+    parts = bb.split_book(text)
+    assert list(dict.fromkeys(c for c, _ in parts)) == ["第一章 › １", "第一章 › ２", "あとがき"]
+    assert "１、１と回した後" in "".join(t for _, t in parts) and "記号" not in parts[0][1]

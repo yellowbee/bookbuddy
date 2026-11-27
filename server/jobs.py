@@ -1,6 +1,7 @@
 """The one job slot. The engine's state assumes one action at a time, and files a reply under the
 passage that's current when it ends, so replies, moves and book switches never overlap."""
 import itertools
+import re
 import threading
 import time
 
@@ -71,6 +72,7 @@ class Runner:
         self.current = None
         self.ollama_ok = True
         self.told_studying = False   # what the browser was last told
+        self.told_about = None       # and what that studying is for (see bb.study_about)
         self._ids = itertools.count(1)
 
     def start(self, kind, fn, place=None, user_text=None, shown=None):
@@ -121,8 +123,14 @@ class Runner:
             bus.publish("ollama", ok=ok)
 
     def studying(self):
+        """Whether background studying is running now; told_about then says what it's for."""
         self.told_studying = bb.study_busy.is_set()
+        self.told_about = bb.study_about if self.told_studying else None
         return self.told_studying
+
+    def study_changed(self):
+        busy = bb.study_busy.is_set()
+        return self.told_studying != busy or self.told_about != (bb.study_about if busy else None)
 
     def check_ollama(self):
         """Ask Ollama for its version (this doesn't involve a model)."""
@@ -146,6 +154,12 @@ runner = Runner()
 
 class ServerOutput(bb.Output):
     """Sends what the engine has to say to the browser."""
+
+    def notice(self, text, hide_prompt=False):
+        # Of the engine's status lines, only the end of a study session is news here: the header
+        # already shows what is being studied.
+        if text.startswith("Study session done"):
+            bus.publish("notice", text=re.sub(r"#\d+ '(.*)'", r"“\1”", text), kind="status")
 
     def result(self, text, kind="", **data):
         if kind not in ("place", "hint") or (kind == "place" and not text.startswith(("Moved", "Now reading"))):

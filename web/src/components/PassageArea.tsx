@@ -131,10 +131,30 @@ export function PassageArea({ bb }: { bb: BookBuddy }) {
   )
 }
 
+/** The chapter as the title shows it. A scene number under a chapter ("第一章 › ５", as in 白夜行)
+ * gives way to the study section's number, as the Sections list numbers it: "第一章 › S7". */
+export function chapterTitle(chapter: string, section: number | null) {
+  if (chapter === 'Opening') return '' // text before the first chapter
+  const levels = chapter.split(' › ')
+  if (levels.length > 1 && section !== null && /^[0-9０-９]{1,4}$/.test(levels.at(-1)!))
+    return [...levels.slice(0, -1), `S${section}`].join(' › ')
+  return chapter
+}
+
 function Heading({ passage: p, here }: { passage: Passage; here: boolean }) {
+  const chapter = chapterTitle(p.chapter, p.section)
   return (
     <div className="mb-4">
-      <h1 className="font-book text-title font-semibold">{p.chapter}</h1>
+      {/* The chapter, then the section's label once it's studied. Text before the first chapter
+          ("Opening") has no chapter title: the label alone is the title. */}
+      {chapter && <h1 className="font-book text-title font-semibold">{chapter}</h1>}
+      {p.label &&
+        (chapter ? (
+          <h2 className="mt-0.5 font-book text-dialog text-ink/80">{p.label}</h2>
+        ) : (
+          <h1 className="font-book text-title font-semibold">{p.label}</h1>
+        ))}
+      {!chapter && !p.label && <h1 className="font-book text-title font-semibold">{p.chapter}</h1>}
       <p className="mt-1 flex items-center gap-3 text-small text-muted">
         <span>
           {p.section !== null && `Section ${p.section}/${p.sections}  ·  `}
