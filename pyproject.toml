@@ -5,9 +5,13 @@ requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.115",
     "httpx>=0.28",
+    "jamdict>=0.1a11.post2",
+    "jamdict-data>=1.5",
     "ollama>=0.6.3",
     "pymorphy3>=2.0.6",
     "pypdf>=7.1.1",
+    "sudachidict-core>=20261015",
+    "sudachipy>=0.7.0",
     "uvicorn>=0.30",
 ]
 

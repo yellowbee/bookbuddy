@@ -2,7 +2,9 @@ import { useCallback, useState } from 'react'
 import { Group, Panel, Separator, useDefaultLayout } from 'react-resizable-panels'
 import { ConversationArea } from './components/ConversationArea'
 import { Header } from './components/Header'
+import { Library } from './components/Library'
 import { PassageArea } from './components/PassageArea'
+import { Sections } from './components/Sections'
 import { Banner } from './components/ui'
 import { useBookBuddy } from './useBookBuddy'
 
@@ -23,6 +25,8 @@ export function App() {
   return (
     <div className="flex h-full flex-col">
       <Header bb={bb} />
+      <Library bb={bb} />
+      <Sections bb={bb} />
       {bb.connected === false ? (
         <Banner text="Lost connection to Book Buddy. Reconnecting…" action="Reconnect now" onAction={bb.reconnect} />
       ) : (

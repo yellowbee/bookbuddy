@@ -104,7 +104,8 @@ class FakeOllama:
                     "open_questions": ["Why?"], "next_up": "Go on.", "book_memory": "Fake memory.",
                     "reader_profile": "Fake profile.", "language": "English",
                     "dictionary_form": "word", "part_of_speech": "verb", "is_verb": True,
-                    "explanation": "Fake explanation."}
+                    "explanation": "Fake explanation.", "sense": 1, "in_passage": "Fake context.",
+                    "meaning": "Fake meaning."}
             return json.dumps({k: fill[k] for k in wants}), None
         # "TOOL name {json}" in the user's message makes the model call that tool
         if last["role"] == "user" and content.startswith("TOOL "):

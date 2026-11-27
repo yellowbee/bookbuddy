@@ -12,6 +12,7 @@ export function Header({ bb }: { bb: BookBuddy }) {
   const other = theme === 'dark' ? 'light' : 'dark'
   const job = state?.job
   const name = state?.name ?? 'Page'
+  const importing = state?.importing
   const status = !connected
     ? 'Offline'
     : job?.phase === 'studying' || (!job && state?.studying)
@@ -19,9 +20,11 @@ export function Header({ bb }: { bb: BookBuddy }) {
       : job
         ? job.phase === 'replying'
           ? `${name} is replying`
-          : job.kind === 'word' && job.what
-            ? job.what.replace(/ \d+\/\d+:/, '') // "Explaining поплёлся"
-            : 'Working'
+          : job.kind === 'import'
+            ? 'Saving the new book'
+            : job.kind === 'word' && job.what
+              ? job.what.replace(/ \d+\/\d+:/, '') // "Explaining поплёлся"
+              : 'Working'
         : state?.ollama === false
           ? `${name}: unavailable`
           : `${name}: idle`
@@ -33,11 +36,17 @@ export function Header({ bb }: { bb: BookBuddy }) {
         <DropdownMenu.Trigger asChild>
           <Button kind="ghost" className="max-w-90 min-w-0" disabled={!connected || !!job || !state?.books.length}>
             <span className="truncate">{state?.book?.title ?? 'No book'}</span>
-            <span aria-hidden className="text-[10px]">▾</span>
+            <span aria-hidden className="text-[10px]">
+              ▾
+            </span>
           </Button>
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
-          <DropdownMenu.Content align="start" sideOffset={4} className={`${floating} max-h-96 max-w-110 overflow-auto p-1.5`}>
+          <DropdownMenu.Content
+            align="start"
+            sideOffset={4}
+            className={`${floating} max-h-96 max-w-110 overflow-auto p-1.5`}
+          >
             <DropdownMenu.RadioGroup value={String(state?.book?.id ?? '')}>
               {state?.books.map((b) => (
                 <DropdownMenu.RadioItem
@@ -47,21 +56,45 @@ export function Header({ bb }: { bb: BookBuddy }) {
                   onSelect={() => b.id !== state.book?.id && bb.switchBook(b.id)}
                 >
                   <span className="min-w-0 flex-1 truncate">{b.title}</span>
-                  <span className="ml-4 text-small font-normal text-muted">
-                    {b.passages ? b.status : 'no file'}
-                  </span>
+                  <span className="ml-4 text-small font-normal text-muted">{b.passages ? b.status : 'no file'}</span>
                 </DropdownMenu.RadioItem>
               ))}
             </DropdownMenu.RadioGroup>
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
-      {['Sections', 'Library', 'Tasks'].map((t) => (
-        <Button key={t} kind="ghost" disabled title={LATER}>
-          {t}
-        </Button>
-      ))}
+      <Button
+        kind="ghost"
+        disabled={!connected || !state?.book?.passages}
+        title={state?.book && !state.book.passages ? 'This book has no file, so it has no sections' : undefined}
+        onClick={() => bb.openSections(true)}
+      >
+        Sections
+      </Button>
+      <Button kind="ghost" disabled={!connected} onClick={() => bb.openLibrary('list')}>
+        Library
+      </Button>
+      <Button kind="ghost" disabled title={LATER}>
+        Tasks
+      </Button>
       <span className="flex-1" />
+      {importing && connected && (
+        <span className="flex items-center gap-1 text-small text-accent">
+          <span role="status" className="max-w-80 truncate">
+            Importing “{importing.title}”
+            {importing.step === 'indexing' && importing.total
+              ? `: ${Math.round((importing.done / importing.total) * 100)}%`
+              : importing.step === 'saving'
+                ? ': saving'
+                : '…'}
+          </span>
+          {importing.step !== 'saving' && (
+            <Button kind="ghost" className="h-7 px-2 text-small" onClick={bb.cancelImport}>
+              Cancel
+            </Button>
+          )}
+        </span>
+      )}
       <span role="status" className={`text-small whitespace-nowrap ${busy ? 'text-accent' : 'text-muted'}`}>
         {status}
       </span>

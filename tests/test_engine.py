@@ -190,7 +190,9 @@ def test_next_with_and_without_discussing(bb, fake, ui):
     assert bb.current_passage(1) == 4
     bb.next_passages()
     body = fake.requests[0][1]
-    assert body["messages"][-1]["content"] == bb.NEXT_OPENER
+    assert body["messages"][-1]["content"] == ("(I just read the passage above: passage 6 of 'The Lamp', "
+                                               "Part II › Chapter 3. Start the discussion about it, in English.)")
+    assert bb.shown_message("user", body["messages"][-1]["content"]) == "(read the next passage)"
     assert "read_next" not in [t["function"]["name"] for t in body["tools"]]
 
 
@@ -428,3 +430,22 @@ def test_cancelling_study_at_any_moment(bb, fake, ui, delay):
         while bb.study_busy.is_set():
             assert time.time() < end
             time.sleep(0.02)
+
+
+def test_japanese_pdf_lines_become_paragraphs(bb):
+    """A Japanese PDF's printed lines are joined back into paragraphs (see japanese_pdf_text)."""
+    pages = [["\ufeff容疑者Ｘの献身"],
+             ["\u3000午前七時三十五分、石神はいつものようにアパートを出た。三月に入ったとはいえ、ま",
+              "だ風はかなり冷たい。",
+              "「訊かれたんです、篠崎駅に行くには、どう行けば一番早",
+              "いかなって」",
+              "\u3000しかし、自転車の持ち主が間違いなく証言することがある。それ は、盗まれた場所だ。",
+              "7"]]
+    text = bb.japanese_pdf_text(pages, {1: "１章"}, set(), 40)
+    assert text.split("\n") == [
+        "容疑者Ｘの献身", bb.HEADING + "１章",
+        "午前七時三十五分、石神はいつものようにアパートを出た。三月に入ったとはいえ、まだ風はかなり冷たい。",
+        "「訊かれたんです、篠崎駅に行くには、どう行けば一番早いかなって」",
+        "しかし、自転車の持ち主が間違いなく証言することがある。それは、盗まれた場所だ。"]
+    parts = bb.split_book(text)
+    assert [c for c, _ in parts] == ["１章"]   # the title page alone isn't a passage

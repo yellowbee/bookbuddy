@@ -2,7 +2,8 @@
 to the model (prompts, tools and tool results included), same data saved.
 
 The intended changes are first made to a copy of the original (see reference): Page always sees the
-current passage, Next goes to the passage after it, and search uses bge-m3 (see japanese_processing.md)."""
+current passage, Next goes to the passage after it, the Next opener names the passage, search uses
+bge-m3, and the words table has two columns for Japanese entries (see japanese_processing.md)."""
 import importlib.util
 import json
 import os
@@ -59,6 +60,32 @@ def reference(folder):
                                     # non-English books (ollama pull bge-m3; books re-index themselves)''',
         '''EMBED_MODEL = "bge-m3"              # for searching passages by meaning, in any language (ollama pull
                                     # bge-m3); books made with another model re-index themselves''')
+    sub('''               "WHERE passage IS NULL AND section IS NOT NULL")
+    db.commit()
+''', '''               "WHERE passage IS NULL AND section IS NOT NULL")
+    db.commit()
+    if "form" not in [c[1] for c in db.execute("PRAGMA table_info(words)")]:
+        db.execute("ALTER TABLE words ADD COLUMN form TEXT")   # Japanese: the word as in its passage
+        db.execute("ALTER TABLE words ADD COLUMN kind TEXT")   # Japanese: 'word' or 'phrase'
+        db.commit()
+''')
+    sub('''NEXT_OPENER = "(I just read the passage above. Start the discussion about it.)"   # sent by /next
+''', '''NEXT_OPENER = "(I just read the passage above. Start the discussion about it.)"   # sent by /next
+
+def next_opener():
+    bid = current_book_id()
+    idx = None if bid is None else current_passage(bid)
+    if idx is None:
+        return NEXT_OPENER
+    title = q("SELECT title FROM books WHERE id=?", (bid,))[0][0]
+    chapter = q("SELECT chapter FROM passages WHERE book_id=? AND idx=?", (bid, idx))
+    where = f"passage {idx + 1} of '{title}'" + (f", {chapter[0][0]}" if chapter else "")
+    return f"(I just read the passage above: {where}. Start the discussion about it, in {reply_language(bid)}.)"
+''')
+    sub("                opener = NEXT_OPENER\n", "                opener = next_opener()\n")
+    sub('''                  "Ukrainian": "Нічні підйоми Мари до маяка"}''',
+        '''                  "Ukrainian": "Нічні підйоми Мари до маяка",
+                  "Japanese": "マラが毎晩灯台に上る"}''')   # Japanese books' section labels
     path = folder / "reference.py"
     path.write_text(s, "utf-8", newline="")
     return path

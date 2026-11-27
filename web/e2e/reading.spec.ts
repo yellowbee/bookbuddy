@@ -93,6 +93,29 @@ test('browsing changes only what is shown', async ({ page, request }) => {
   await isPlace(page, 3) // viewing isn't remembered
 })
 
+test('searching the book finds passages, and views one', async ({ page, request }) => {
+  const before = await fake(request, {})
+  const sent: string[] = []
+  page.on('request', (r) => r.method() !== 'GET' && sent.push(r.url()))
+  const search = page.getByRole('combobox', { name: 'Search this book' })
+  await search.fill('lit the lamp')
+  await expect(page.getByText('7 passages contain “lit the lamp”. Showing the first 5.')).toBeVisible()
+  const rows = page.getByRole('option')
+  await expect(rows).toHaveCount(5)
+  await expect(rows.nth(2)).toContainText('Passage 3 (your place)')
+  await expect(rows.nth(0)).toContainText('…wiped the glass with her sleeve, and lit the lamp. It caught slowly')
+  await search.fill('Lit the lamp') // exactly: the same case
+  await expect(page.getByText('No passage contains “Lit the lamp”.')).toBeVisible()
+  await search.fill('Passage number 6 begins')
+  await expect(rows).toHaveCount(1)
+  await search.press('Enter')
+  await expect(text(page, 6)).toBeVisible()
+  await expect(page.getByText('Viewing passage 6. Your place is 3.')).toBeVisible()
+  await expect(page.getByRole('listbox')).toBeHidden()
+  expect(sent).toEqual([])
+  expect(await fake(request, {})).toEqual(before) // only reads; no model
+})
+
 test('Set current moves your place, and Next follows it', async ({ page, request }) => {
   await fake(request, { study_delay: 1 })
   await goTo(page, 5)
@@ -271,7 +294,10 @@ test('losing the server', async ({ page }) => {
 
 test('a page reply cannot load anything from elsewhere', async ({ page }) => {
   const outside: string[] = []
-  page.on('request', (r) => !r.url().startsWith('http://localhost:8399') && !r.url().startsWith('data:') && outside.push(r.url()))
+  page.on(
+    'request',
+    (r) => !r.url().startsWith('http://localhost:8399') && !r.url().startsWith('data:') && outside.push(r.url()),
+  )
   await page.reload()
   await isPlace(page, 3)
   expect(outside).toEqual([])
@@ -375,4 +401,70 @@ test('the tabs can be resized and hidden, and stay that way', async ({ page }) =
   await page.getByRole('tab', { name: 'Notes 1' }).click() // a tab shows them again, at their size
   await expect(page.getByText('My note')).toBeVisible()
   expect(Math.abs((await height()) - taller)).toBeLessThan(3)
+})
+
+test('Japanese: saved words first; else save as a phrase, or check words to save', async ({ page }) => {
+  const words = page.getByLabel('Words in the selection')
+  await select(page, '見上げた')
+  await expect(button(page, 'Save as phrase')).toBeEnabled()
+  await button(page, 'Save as words').click()
+  await expect(words.getByText('見上げ', { exact: true })).toBeVisible()
+  await expect(words).toContainText('見上げる (みあげる) · verb')
+  await expect(button(page, 'Confirm')).toBeDisabled() // nothing starts checked
+  await words.getByRole('checkbox').first().check()
+  await button(page, 'Confirm').click()
+  await expect(page.getByRole('tab', { name: 'Words 3' })).toBeVisible()
+  await expect(page.getByText("(みあげる, verb) to look up at; to raise one's eyes")).toBeVisible()
+  await idle(page)
+
+  await select(page, '灯台を見上げた') // found by its words, in another form
+  await expect(page.getByRole('tooltip')).toContainText('見上げる')
+  await expect(page.getByRole('tooltip')).toContainText('In this passage: Fake context.')
+  await page.keyboard.press('Escape')
+
+  await select(page, '猫の手も借りたい')
+  await button(page, 'Save as phrase').click()
+  await expect(page.getByText('(phrase) extremely busy; wanting even the help of a cat')).toBeVisible()
+  await idle(page)
+  await select(page, '猫の手も借りたい')
+  await expect(page.getByRole('tooltip')).toContainText('(phrase) extremely busy')
+  await page.keyboard.press('Escape')
+
+  await select(page, '灯台守の娘は猫の手も借りたいほど忙しかった') // longer than a phrase can be
+  await expect(button(page, 'Save as phrase')).toBeDisabled()
+  await expect(button(page, 'Save as words')).toBeEnabled()
+})
+
+test('the Library: switch books, import a Japanese book, add a paper book', async ({ page }) => {
+  const library = page.getByRole('dialog')
+  await button(page, 'Library').click()
+  await expect(library.getByRole('button', { name: /The Lamp/ })).toHaveAttribute('aria-current', 'true')
+  await expect(library.getByRole('button', { name: /Paper Book/ })).toContainText('paper book · ch. 4')
+  await library.getByRole('button', { name: /Маяк/ }).click()
+  await expect(library).toBeHidden()
+  await expect(button(page, 'Маяк')).toBeVisible()
+
+  await button(page, 'Library').click()
+  await button(page, 'Add book').click()
+  await page.getByLabel('File').selectOption('tomoshibi.txt')
+  await expect(page.getByLabel('Title')).toHaveValue('tomoshibi') // from the file name
+  await page.getByLabel('Title').fill('灯台守の娘')
+  await button(page, 'Import book').click()
+  await expect(library).toBeHidden()
+  await expect(messages(page)).toContainText('Added “灯台守の娘”')
+  await expect(button(page, '灯台守の娘')).toBeVisible() // now the current book
+  await button(page, 'Start reading').click()
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('第一章')
+  await expect(page.getByText(/^マラは油の缶を腰に抱え、灯台の階段を/)).toBeVisible() // no ruby, no markup
+  await idle(page)
+
+  await button(page, 'Library').click()
+  await button(page, 'Add book').click()
+  await page.getByLabel('Title').fill('Salt Roads')
+  await page.getByLabel('Start reading it now').uncheck()
+  await button(page, 'Add book').click()
+  await expect(library).toBeHidden()
+  await button(page, 'Library').click()
+  await expect(library.getByRole('button', { name: /Salt Roads/ })).toContainText('paper book')
+  await expect(library.getByRole('button', { name: /灯台守の娘/ })).toHaveAttribute('aria-current', 'true')
 })

@@ -19,7 +19,7 @@ export interface CurrentBook extends Book {
 
 export interface Job {
   id: number
-  kind: 'input' | 'command' | 'next' | 'move' | 'switch' | 'word'
+  kind: 'input' | 'command' | 'next' | 'move' | 'switch' | 'word' | 'add' | 'import'
   phase: 'working' | 'studying' | 'replying'
   what: string // what is being studied or explained
   book_id: number | null
@@ -41,6 +41,23 @@ export interface AppState {
   studying: boolean
   ollama: boolean
   name: string
+  importing: Importing | null
+}
+
+/** A book being imported from the Library: reading the file, indexing its passages, then saving. */
+export interface Importing {
+  title: string
+  file: string
+  step: 'reading' | 'indexing' | 'saving'
+  done: number // passages indexed
+  total: number
+}
+
+export interface NewBook {
+  title: string
+  author: string
+  file: string | null // in the books folder; null for a paper book
+  start: boolean // make it the current book
 }
 
 export interface Passage {
@@ -54,11 +71,51 @@ export interface Passage {
   text: string
 }
 
+/** Passages that contain a text exactly: the first 5 in book order, and how many there are in all. */
+export interface SearchResults {
+  count: number
+  results: {
+    passage: number
+    chapter: string
+    before: string // the text around the first match, on one line ("…" where it's cut)
+    match: string
+    after: string
+  }[]
+}
+
+/** A study section of a book. Passage numbers are 1-based. */
+export interface Section {
+  section: number
+  start: number
+  end: number
+  part: string // "" when the book has no parts
+  chapter: string
+  state: 'studied' | 'unstudied' | 'back_matter' | 'hidden' // hidden: ahead of you, in spoiler-safe mode
+  label: string | null // only for studied sections (may still be coming)
+  discussed: number // messages about it
+  here: boolean // holds the current passage
+}
+
 export interface Word {
   id: number
-  word: string
+  word: string // Japanese words: the dictionary form
   notes: string | null
+  form?: string | null // Japanese: as it appears in the passage
+  kind?: 'word' | 'phrase' | null // Japanese only
 }
+
+/** A word of a Japanese selection, to choose in the Save as words list. */
+export interface Piece {
+  text: string // as it appears in the passage
+  word: string // dictionary form
+  reading: string // of the dictionary form, in hiragana
+  pos: string
+  minor: boolean // a particle or ending
+  joined: boolean // a dictionary word made of the pieces after it (灯台守 = 灯台 + 守)
+}
+
+/** What Save sends: a selection as /addwords takes it; or, for Japanese, a phrase or chosen words. */
+export type NewWord = { text: string; kind?: 'phrase' } | { kind: 'words'; words: { word: string; form: string }[] }
 
 export interface Note {
   id: number
@@ -93,6 +150,7 @@ export type ServerEvent =
   | { type: 'ollama'; ok: boolean }
   | { type: 'notice'; text: string; kind: string }
   | { type: 'changed' }
+  | { type: 'import'; importing: Importing | null }
 
 export class ApiError extends Error {
   code: string
@@ -135,10 +193,16 @@ export type JobStarted = { job: number }
 export const api = {
   state: () => get<AppState>('/state'),
   passage: (book: number, n: number) => get<Passage>(`/books/${book}/passages/${n}`),
+  search: (book: number, text: string) =>
+    get<SearchResults>(`/books/${book}/search?text=${encodeURIComponent(text)}`),
+  sections: (book: number, all: boolean) => get<Section[]>(`/books/${book}/sections${all ? '?all=true' : ''}`),
   words: (book: number, n: number) => get<Word[]>(`/books/${book}/passages/${n}/words`),
   /** Saved words of a passage that match a selection, in any form. */
   findWord: (book: number, n: number, text: string) =>
     get<Word[]>(`/books/${book}/passages/${n}/words/find?text=${encodeURIComponent(text)}`),
+  /** The words of a Japanese selection, to choose from. */
+  splitWords: (book: number, n: number, text: string) =>
+    get<Piece[]>(`/books/${book}/passages/${n}/words/split?text=${encodeURIComponent(text)}`),
   notes: (book: number, n: number) => get<Note[]>(`/books/${book}/passages/${n}/notes`),
   history: (book: number | null, n: number | null) =>
     get<Message[]>(
@@ -146,9 +210,13 @@ export const api = {
     ),
   send: (place: Place, text: string) => post<JobStarted>('/input', { ...place, text }),
   next: (place: Place, count: number, discuss: boolean) => post<JobStarted>('/next', { ...place, count, discuss }),
-  saveWord: (place: Place, text: string) => post<JobStarted>('/words', { ...place, text }),
+  saveWord: (place: Place, word: NewWord) => post<JobStarted>('/words', { ...place, ...word }),
   move: (place: Place, to: number) => post<JobStarted>('/move', { ...place, to }),
   switchBook: (book: number) => post<JobStarted>(`/books/${book}/current`),
+  bookFiles: () => get<{ folder: string; files: string[] }>('/books/files'),
+  /** A paper book is added at once (a job); a file is imported in the background. */
+  addBook: (book: NewBook) => post<JobStarted | { importing: true }>('/books', book),
+  cancelImport: () => post<{ stopped: boolean }>('/import/cancel'),
   cancel: (job: number) => post<{ stopped: boolean }>(`/jobs/${job}/cancel`),
   activity: (draft: boolean) => post<object>('/activity', { draft }),
   checkOllama: () => post<{ ok: boolean }>('/ollama/check'),
@@ -157,3 +225,6 @@ export const api = {
 /** Whether a job is explaining this word now (its `what` reads "Explaining 1/2: word"). */
 export const isExplaining = (job: Job | null | undefined, word: string) =>
   job?.kind === 'word' && job.what.endsWith(`: ${word.slice(0, 30)}`)
+
+/** Kana or kanji: Japanese text, whose words are found and saved differently (japanese_processing.md, 6). */
+export const isJapanese = (text: string) => /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(text)

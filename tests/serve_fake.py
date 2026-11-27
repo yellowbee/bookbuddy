@@ -19,14 +19,15 @@ os.environ["BOOK_BUDDY_DB"], os.environ["OLLAMA_HOST"] = str(db), fake.url
 import uvicorn   # noqa: E402
 
 import book_buddy as bb   # noqa: E402
-from conftest import fill_db   # noqa: E402
+from conftest import AOZORA, fill_db   # noqa: E402
 from fastapi import Request   # noqa: E402
 from server.main import app   # noqa: E402
 
 TEXT = ["Mara climbed the last turn of the stair with the oil can against her hip, counting as her father "
         "had taught her: ninety-one, ninety-two. Nobody sensible would be out tonight.",
         "She trimmed the wick, wiped the glass with her sleeve, and lit the lamp. It caught slowly, as "
-        "though it resented being needed.", "“You could leave it dark,” Tomas had said at supper."]
+        "though it resented being needed.", "“You could leave it dark,” Tomas had said at supper.",
+        "トマスは黙って灯台を見上げた。灯台守の娘は猫の手も借りたいほど忙しかった。"]   # for Japanese words
 
 
 def reset():
@@ -44,6 +45,11 @@ def reset():
 
 reset()
 control = []
+# Book files to import, in a folder of their own (never the real books folder)
+bb.BOOKS_DIR = db.parent / "books"
+bb.BOOKS_DIR.mkdir()
+(bb.BOOKS_DIR / "tomoshibi.txt").write_bytes(AOZORA.replace("\n", "\r\n").encode("cp932"))
+(bb.BOOKS_DIR / "the_sea.txt").write_text("Chapter 1\n\n" + "The sea was grey and the wind was cold. " * 80, "utf-8")
 
 
 @app.post("/fake")

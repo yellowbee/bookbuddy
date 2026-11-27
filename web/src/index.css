@@ -2,6 +2,7 @@
 @import '@fontsource-variable/nunito';
 @import '@fontsource-variable/nunito/wght-italic.css';
 @import '@fontsource-variable/onest';
+@import '@fontsource-variable/noto-sans-jp'; /* Japanese text (japanese_processing.md, 4.5) */
 
 /* The colors and fonts of the Figma design (see "Settled design" in bookbuddy_app.md). */
 :root {
@@ -52,8 +53,8 @@
   --color-away-soft: var(--away-soft);
   --color-danger: var(--danger);
   --color-danger-soft: var(--danger-soft);
-  --font-sans: 'Onest Variable', sans-serif;
-  --font-book: 'Nunito Variable', sans-serif;
+  --font-sans: 'Onest Variable', 'Noto Sans JP Variable', sans-serif;
+  --font-book: 'Nunito Variable', 'Noto Sans JP Variable', sans-serif;
   --text-passage: 16px;
   --text-passage--line-height: 22px;
   --text-title: 24px;

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { App } from './App'
@@ -46,6 +46,23 @@ beforeEach(() => {
     }
     if (path === '/state') return Response.json(state)
     if (path.endsWith('/history')) return Response.json(history)
+    if (path.includes('/search?')) {
+      const text = new URL(path, 'http://x').searchParams.get('text')!
+      const results = text === 'lamp' ? [2, 3, 5, 6, 7].map((n) => ({ passage: n, chapter: `Chapter ${n}`, before: '…lit the ', match: text, after: ` ${n}.` })) : []
+      return Response.json({ count: results.length ? 9 : 0, results })
+    }
+    if (path.includes('/sections')) {
+      const all = path.includes('all=true')
+      const row = (section: number, start: number, end: number, part: string, chapter: string, state: string, label: string | null, here = false) =>
+        ({ section, start, end, part, chapter, state, label, discussed: section === 2 ? 5 : 0, here })
+      return Response.json([
+        row(1, 1, 1, '', 'Preface', 'studied', 'Opening words'),
+        row(2, 2, 3, 'Part I', 'Chapter 1', 'studied', 'Lighting the lamp', true),
+        row(3, 4, 5, 'Part I', 'Chapter 2', 'unstudied', null),
+        all ? row(4, 6, 6, 'Part II', 'Chapter 3', 'studied', 'The storm') : row(4, 6, 6, 'Part II', 'Chapter 3', 'hidden', null),
+        row(5, 7, 7, '', 'Index', 'back_matter', null),
+      ])
+    }
     if (/words|notes/.test(path)) return Response.json([])
     const n = Number(path.split('/').at(-1))
     return Response.json({ book_id: 1, book: 'The Lamp', passage: n, total: 7, chapter: 'One', section: 1, sections: 2, text: `Text ${n}` })
@@ -116,6 +133,65 @@ test('Enter sends, Shift+Enter starts a line, nothing is sent while busy', async
   await typeIn(box, 'c{Enter}')
   expect(posts.filter((p) => p.path === '/input')).toHaveLength(1)
   expect((box as HTMLTextAreaElement).value).toBe('c')
+})
+
+test('searching the book, and viewing a passage found', async () => {
+  await show()
+  const box = screen.getByRole('combobox', { name: 'Search this book' })
+  await typeIn(box, 'lamp')
+  expect(await screen.findByText('9 passages contain “lamp”. Showing the first 5.')).toBeTruthy()
+  const rows = screen.getAllByRole('option')
+  expect(rows.map((r) => r.textContent)).toEqual([
+    'Passage 2Chapter 2…lit the lamp 2.', 'Passage 3 (your place)Chapter 3…lit the lamp 3.',
+    'Passage 5Chapter 5…lit the lamp 5.', 'Passage 6Chapter 6…lit the lamp 6.', 'Passage 7Chapter 7…lit the lamp 7.',
+  ])
+  await userEvent.keyboard('{ArrowDown}{ArrowDown}{Enter}') // the third: passage 5
+  expect(await screen.findByText('Text 5')).toBeTruthy()
+  expect(screen.getByText(/Viewing passage 5\. Your place is 3\./)).toBeTruthy()
+  expect(screen.queryByRole('listbox')).toBeNull() // closed; the text stays in the box
+  expect((box as HTMLInputElement).value).toBe('lamp')
+
+  await typeIn(box, '{Backspace}x') // "lamx"
+  expect(await screen.findByText('No passage contains “lamx”.')).toBeTruthy()
+  await userEvent.click(screen.getByRole('button', { name: 'Clear search' }))
+  expect((box as HTMLInputElement).value).toBe('')
+  expect(screen.queryByText(/lamx/)).toBeNull() // cleared: no results shown
+})
+
+test('a passage found can be clicked', async () => {
+  await show()
+  await typeIn(screen.getByRole('combobox', { name: 'Search this book' }), 'lamp')
+  await userEvent.click(await screen.findByText('Chapter 7'))
+  expect(await screen.findByText('Text 7')).toBeTruthy()
+})
+
+test('the sections, and viewing one', async () => {
+  await show()
+  await userEvent.click(screen.getByRole('button', { name: 'Sections' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Sections' })
+  expect(await within(dialog).findByText(/3 of 4 studied/)).toBeTruthy()
+  const rows = within(dialog).getAllByRole('button', { name: /^S\d/ })
+  expect(rows.map((r) => r.textContent)).toEqual([
+    'S1Preface: Opening wordspassage 1✓ Studied',
+    'S2Chapter 1: Lighting the lamppassages 2–3 · 5 messages · you are here✓ Studied',
+    'S3Chapter 2passages 4–5Not studied yet',
+    'S4Chapter 3: Ahead of you: label hiddenpassage 6✓ Studied',
+    'S5Indexpassage 7Back matter',
+  ])
+  expect(rows[1].getAttribute('aria-current')).toBe('true')
+  await userEvent.click(within(dialog).getByRole('checkbox', { name: 'Show labels ahead of you' }))
+  expect(await within(dialog).findByText(/The storm/)).toBeTruthy()
+  await userEvent.click(within(dialog).getByText('Chapter 2'))
+  expect(await screen.findByText('Text 4')).toBeTruthy() // only viewed: no move was posted
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(posts).toEqual([])
+})
+
+test('a paper book has no sections to show', async () => {
+  const paper = { ...book, passages: 0, sections: 0, studied: 0 }
+  state = { ...state, books: [paper], book: paper, passage: null }
+  await show()
+  expect(screen.getByRole('button', { name: 'Sections' }).hasAttribute('disabled')).toBe(true)
 })
 
 test('a typed command does not ask about going back', async () => {

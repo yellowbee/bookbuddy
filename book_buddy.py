@@ -245,6 +245,10 @@ with db_lock:
                "messages.book_id AND s.idx=messages.section) "
                "WHERE passage IS NULL AND section IS NOT NULL")
     db.commit()
+    if "form" not in [c[1] for c in db.execute("PRAGMA table_info(words)")]:
+        db.execute("ALTER TABLE words ADD COLUMN form TEXT")   # Japanese: the word as in its passage
+        db.execute("ALTER TABLE words ADD COLUMN kind TEXT")   # Japanese: 'word' or 'phrase'
+        db.commit()
 
 def now():
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -467,7 +471,16 @@ SENTENCE_END = ".!?…\"'”’»:"
 BACK_MATTER_RE = re.compile(
     r"(end)?notes|index|bibliography|references|works cited|further reading|acknowledge?ments"
     r"|(table of )?contents|примечания|комментарии|(предметный |именной )?указатель|библиография"
-    r"|(список )?литературы?|благодарности|содержание|оглавление", re.I)
+    r"|(список )?литературы?|благодарности|содержание|оглавление"
+    r"|注|訳注|原注|参考文献|索引|目次|謝辞", re.I)
+# Japanese books (see japanese_processing.md): 第一章, 第1章, 第二部; a line with only a number, as in
+# 坊っちゃん; and named openings and endings. 部, 編 and 巻 are parts that hold chapters.
+JA_NUMBER = "0-9０-９一二三四五六七八九十百千〇零壱弐参"
+JA_CHAPTER_RE = re.compile(rf"^(第[{JA_NUMBER}]+[章部編巻話回節幕]|[{JA_NUMBER}]{{1,4}}|序章|終章|序|"
+                           r"プロローグ|エピローグ|まえがき|はじめに|あとがき|おわりに|解説|目次)([\s　.．、]|$)")
+JA_PART_RE = re.compile(rf"^第[{JA_NUMBER}]+([部編巻])")
+JA_PART_RANK = {"巻": 0, "編": 1, "部": 2}
+JA_CHARS_PER_WORD = 2.3   # Japanese has no spaces: about this many characters read like one English word
 
 def is_back_matter(chapter):
     """True if any level of the heading is exactly a back-matter name ("Notes › Chapter 3")."""
@@ -521,6 +534,8 @@ def read_pdf(path):
     lengths = sorted(len(l.strip()) for lines in pages for l in lines if l.strip())
     typical = lengths[len(lengths) // 2] if lengths else 60   # median line length
 
+    if detect_language("".join("".join(lines) for lines in pages[:30])) == "Japanese":
+        return japanese_pdf_text(pages, starts, repeated, typical)
     out = []
     for i, lines in enumerate(pages):
         if i in starts:
@@ -538,13 +553,37 @@ def read_pdf(path):
     text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)   # re-join hyphenated words
     return text
 
-def embed(texts, kind):
-    """Embed texts for search. kind is "document" (book passages) or "query" (what's searched)."""
+def japanese_pdf_text(pages, starts, repeated, typical):
+    """A Japanese PDF's text, one paragraph per line. Its printed lines are joined back into
+    paragraphs, without spaces: a paragraph starts with an indent (　) or an opening quote, or after
+    a short line that ends a sentence."""
+    out, ended = [], True
+    for i, lines in enumerate(pages):
+        if i in starts:
+            out.append(f"\n{HEADING}{starts[i]}")
+            ended = True
+        for line in lines:
+            line = line.replace("﻿", "").rstrip()
+            s = re.sub(r"(?<=[^\x00-\x7f]) +(?=[^\x00-\x7f])", "", line.strip())   # "それ は" -> "それは"
+            if not s or s in repeated or s.isdigit():
+                continue
+            if i in starts and s == starts[i].split(CH_SEP)[-1]:
+                continue   # the chapter title printed on the page; already added as a heading
+            new = ended or line.lstrip(" \t").startswith(("　", "「", "『", "（", "―"))
+            out.append(("\n" if new else "") + s)
+            ended = len(s) < typical * 0.8 and s[-1] in "。」』！？…）"
+    return "".join(out).strip("\n")
+
+def embed(texts, kind, progress=None):
+    """Embed texts for search. kind is "document" (book passages) or "query" (what's searched).
+    progress(done, total) is called after each batch; it may raise to stop."""
     prefix = f"search_{kind}: " if "nomic" in EMBED_MODEL else ""   # nomic models expect these
     vectors = []
     for i in range(0, len(texts), 32):   # in batches
         batch = [prefix + t for t in texts[i:i + 32]]
         vectors += ollama.embed(model=EMBED_MODEL, input=batch)["embeddings"]
+        if progress:
+            progress(len(vectors), len(texts))
     return vectors
 
 def ensure_index(bid):
@@ -562,12 +601,16 @@ def ensure_index(bid):
     set_setting(f"embed_model_{bid}", EMBED_MODEL)
 
 def read_text_file(path):
-    """Read a .txt book in UTF-8, or in an older Russian encoding (Windows-1251, KOI8-R)."""
+    """Read a .txt book in UTF-8, or in an older Russian (Windows-1251, KOI8-R) or Japanese (Shift_JIS,
+    EUC-JP) encoding."""
     data = path.read_bytes()
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
         pass
+    japanese = read_japanese_file(data)
+    if japanese is not None:
+        return japanese
     # Old Russian files: decode both ways and keep the one that reads like Russian. Real Russian
     # text is mostly lowercase letters; the wrong encoding gives mostly capitals and odd symbols.
     common = set("оеаинтсрвлкмдпуяыьгзбчйхжшюцщэфъё")
@@ -578,16 +621,36 @@ def read_text_file(path):
     best = max(candidates, key=score)
     return best if score(best) > 0.5 else data.decode("utf-8", errors="replace")
 
-def split_long(para):
-    """Split an over-long paragraph at sentence ends into chunks of about PASSAGE_WORDS words."""
+def read_japanese_file(data):
+    """Japanese text in Shift_JIS or EUC-JP (Aozora Bunko files are Shift_JIS), or None. Tried before
+    the Russian encodings, whose test Shift_JIS can pass; Russian files never decode as Japanese."""
+    for enc in ("cp932", "euc_jp"):
+        try:
+            text = data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        if detect_language(text[:20000]) == "Japanese":
+            return text
+    return None
+
+def word_count(text, japanese=False):
+    """How long a text is, in words; for Japanese, which has no spaces, in characters per word."""
+    return round(len("".join(text.split())) / JA_CHARS_PER_WORD) if japanese else len(text.split())
+
+def split_long(para, japanese=False):
+    """Split an over-long paragraph at sentence ends into chunks of about PASSAGE_WORDS words.
+    Japanese sentences end at 。！？ (and a closing 」 after them), with no space after."""
     chunks, cur = [], []
-    for sent in re.split(r"(?<=[.!?…”’\"»])\s+", para):
+    joiner = "" if japanese else " "
+    sentences = (re.findall(r"[^。！？]*[。！？]+[」』）)]*|[^。！？]+$", para) if japanese
+                 else re.split(r"(?<=[.!?…”’\"»])\s+", para))
+    for sent in sentences:
         cur.append(sent)
-        if sum(len(s.split()) for s in cur) >= PASSAGE_WORDS:
-            chunks.append(" ".join(cur))
+        if sum(word_count(s, japanese) for s in cur) >= PASSAGE_WORDS:
+            chunks.append(joiner.join(cur))
             cur = []
     if cur:
-        chunks.append(" ".join(cur))
+        chunks.append(joiner.join(cur))
     return chunks
 
 def split_book(raw):
@@ -597,19 +660,33 @@ def split_book(raw):
     if m:
         raw = m.group(1)
     parts_open, chapter, out, buf = {}, "Opening", [], []   # parts_open: rank -> heading
+    japanese = detect_language(raw[:20000]) == "Japanese"   # one line per paragraph, no spaces
 
     def flush():
+        if japanese and not out and chapter == "Opening" and sum(map(len, buf)) < 40:
+            buf.clear()   # only the title page: not a passage to read and discuss
         if buf:
             out.append((chapter, "\n\n".join(buf)))
             buf.clear()
 
-    for para in re.split(r"\n\s*\n", raw):
+    for para in (raw.split("\n") if japanese else re.split(r"\n\s*\n", raw)):
         para = " ".join(para.split())
         if not para:
             continue
         if para.startswith(HEADING.strip()):
             flush()
             chapter = para[len(HEADING.strip()):].strip() or chapter
+            continue
+        if japanese and len(para) < 40 and JA_CHAPTER_RE.match(para):
+            flush()
+            m = JA_PART_RE.match(para)
+            if m:   # 第一部: replaces parts at its level and below
+                rank = JA_PART_RANK[m.group(1)]
+                parts_open = {r: h for r, h in parts_open.items() if r < rank}
+                parts_open[rank] = para
+                chapter = CH_SEP.join(h for _, h in sorted(parts_open.items()))
+            else:
+                chapter = CH_SEP.join([h for _, h in sorted(parts_open.items())] + [para])
             continue
         if len(para) < 80 and CHAPTER_RE.match(para):
             flush()
@@ -622,23 +699,37 @@ def split_book(raw):
             else:
                 chapter = CH_SEP.join([h for _, h in sorted(parts_open.items())] + [para])
             continue
-        for piece in (split_long(para) if len(para.split()) > PASSAGE_WORDS * 2 else [para]):
+        long = word_count(para, japanese) > PASSAGE_WORDS * 2
+        for piece in (split_long(para, japanese) if long else [para]):
             buf.append(piece)
-            if sum(len(p.split()) for p in buf) >= PASSAGE_WORDS:
+            if sum(word_count(p, japanese) for p in buf) >= PASSAGE_WORDS:
                 flush()
     flush()
     return out
 
 def import_file(book_id, file):
+    return save_import(book_id, prepare_import(file))
+
+def prepare_import(file, progress=None):
+    """The slow part of importing: read the file, split it into passages and embed them. Nothing is
+    saved; save_import does that. progress(done, total) follows the embedding (see embed)."""
     path = resolve_file(file)
     raw = read_pdf(path) if path.suffix.lower() == ".pdf" else read_text_file(path)
+    if ("［＃" in raw or "《" in raw) and detect_language(raw[:20000]) == "Japanese":
+        import japanese   # Aozora Bunko markup: headings, ruby readings, editor's notes
+        raw = japanese.clean_aozora(raw, HEADING, CH_SEP)
     parts = split_book(raw)
-    if sum(len(t.split()) for _, t in parts) < 200:
+    lang = detect_language(" ".join(t for _, t in parts[:40]))
+    if sum(word_count(t, lang == "Japanese") for _, t in parts) < 200:
         raise ValueError(f"Found almost no text in {path.name}. If it's a scanned PDF, it needs OCR first.")
+    vectors = embed([txt for _, txt in parts], "document", progress)
+    return {"path": path, "parts": parts, "vectors": vectors, "language": lang}
 
-    vectors = embed([txt for _, txt in parts], "document")
+def save_import(book_id, prepared):
+    """Store a prepared book file as the book's passages and study sections, and start studying it."""
+    path, parts, vectors = prepared["path"], prepared["parts"], prepared["vectors"]
     set_setting(f"embed_model_{book_id}", EMBED_MODEL)
-    set_setting(f"language_{book_id}", detect_language(" ".join(t for _, t in parts[:40])))
+    set_setting(f"language_{book_id}", prepared["language"])
 
     # Group passages into study sections that never cross a chapter boundary.
     sections, start, words = [], 0, 0
@@ -646,7 +737,7 @@ def import_file(book_id, file):
         if i > start and (ch != parts[i - 1][0] or words >= SECTION_WORDS):
             sections.append((start, i - 1, parts[start][0]))
             start, words = i, 0
-        words += len(txt.split())
+        words += word_count(txt, prepared["language"] == "Japanese")
     sections.append((start, len(parts) - 1, parts[start][0]))
 
     with db_lock:
@@ -865,7 +956,8 @@ TEXT:
 
 LABEL_EXAMPLES = {"English": "Mara's nightly climb to the lamp",
                   "Russian": "Ночные подъёмы Мары к маяку",
-                  "Ukrainian": "Нічні підйоми Мари до маяка"}
+                  "Ukrainian": "Нічні підйоми Мари до маяка",
+                  "Japanese": "マラが毎晩灯台に上る"}
 
 def label_rule(bid):
     """How to write a section label, in the book's own language (notes stay in English)."""
@@ -875,8 +967,13 @@ def label_rule(bid):
             f"Name the situation, not the outcome.")
 
 def detect_language(text):
-    """Guess a book's language from its letters: Cyrillic -> Russian (or Ukrainian), else English."""
+    """Guess a book's language from its letters: kana and kanji -> Japanese; Cyrillic -> Russian (or
+    Ukrainian); else English."""
     letters = [c for c in text if c.isalpha()]
+    kana = sum("぀" <= c <= "ヿ" for c in letters)
+    kanji = sum("㐀" <= c <= "鿿" or "豈" <= c <= "﫿" for c in letters)
+    if kana + kanji > len(letters) / 2 and kana > (kana + kanji) * 0.1:   # (kanji alone: Chinese)
+        return "Japanese"
     cyrillic = [c for c in letters if "Ѐ" <= c <= "ӿ"]
     if len(cyrillic) < len(letters) / 2:
         return "English"
@@ -1114,10 +1211,39 @@ def passage_data(bid, idx):
             "section": sec[0][0] if sec else None, "text": text,
             "head": passage_title(bid, name, idx, chapter, total)}
 
+def search_passages(bid, text, limit=5):
+    """The first passages of a book, in book order, that contain text exactly (same case, same
+    characters), and how many contain it in all. Each result has the text around the first match,
+    split into before/match/after, to show on one line. Only reads."""
+    text = " ".join(text.split())   # passages have single spaces inside paragraphs
+    if not text:
+        return {"count": 0, "results": []}
+    count = q("SELECT COUNT(*) FROM passages WHERE book_id=? AND instr(text, ?) > 0", (bid, text))[0][0]
+    rows = q("SELECT idx, chapter, text FROM passages WHERE book_id=? AND instr(text, ?) > 0 "
+             "ORDER BY idx LIMIT ?", (bid, text, limit))
+    # Japanese characters are about twice as wide, so less context fits on the line.
+    before_n, after_n = (12, 40) if is_japanese(text) else (40, 90)
+    results = []
+    for idx, chapter, body in rows:
+        body = " ".join(body.split())
+        at = body.find(text)
+        start, end = max(0, at - before_n), min(len(body), at + len(text) + after_n)
+        before, after = body[start:at], body[at + len(text):end]
+        if start > 0 and " " in before and not is_japanese(before):
+            before = before[before.index(" ") + 1:]   # start at a whole word
+        if end < len(body) and " " in after.strip() and not is_japanese(after):
+            after = after[:after.rstrip().rindex(" ")]   # and end at one
+        results.append({"passage": idx + 1, "chapter": chapter, "before": ("…" if start > 0 else "") + before,
+                        "match": text, "after": after + ("…" if end < len(body) else "")})
+    return {"count": count, "results": results}
+
 def words_data(bid, idx):
-    """The words saved under a passage. notes is None if a word isn't explained yet."""
-    return [{"id": i, "word": w, "notes": n} for i, w, n in q(
-        "SELECT id, word, notes FROM words WHERE book_id=? AND passage=? ORDER BY id", (bid, idx))]
+    """The words saved under a passage. notes is None if a word isn't explained yet. For Japanese
+    entries, kind is "word" or "phrase", and form is the word as it appears in the passage (a word
+    itself is saved in its dictionary form); both are None for other languages."""
+    return [{"id": i, "word": w, "notes": n, "form": f, "kind": k} for i, w, n, f, k in q(
+        "SELECT id, word, notes, form, kind FROM words WHERE book_id=? AND passage=? ORDER BY id",
+        (bid, idx))]
 
 def notes_data(bid, idx):
     """The user's own notes on a passage."""
@@ -1204,6 +1330,19 @@ def add_book(title: str, author: str = "", file: str = "", priority: int = 0,
     if start_now or current_book_id() is None:
         msg += " " + start_book(f"#{bid}")
     return msg
+
+def add_prepared_book(title, author, prepared, start_now=False):
+    """Add a book whose file prepare_import has already read (the web server imports in two steps, so
+    the slow part doesn't hold up chat). Returns the new book's id."""
+    if q("SELECT id FROM books WHERE lower(title)=lower(?) AND lower(coalesce(author,''))=lower(?)",
+         (title, author)):
+        raise ValueError(f"'{title}' is already on the list.")
+    bid = insert("INSERT INTO books(title, author, added, priority) VALUES (?,?,?,?)",
+                 (title, author, today(), 0))
+    save_import(bid, prepared)
+    if start_now or current_book_id() is None:
+        start_book(f"#{bid}")
+    return bid
 
 def attach_file(file: str, book: str = "") -> str:
     """Attach a .txt or .pdf copy of a book that is already on the list (replaces any earlier file).
@@ -1485,6 +1624,19 @@ def sections(book: str = "", show_ahead: bool = False) -> str:
 
 STOPPED_MARK = "(stopped)"   # ends a reply the user stopped
 NEXT_OPENER = "(I just read the passage above. Start the discussion about it.)"   # sent by /next
+
+def next_opener():
+    """What /next sends: NEXT_OPENER naming the passage and the reply language. An opener that's the
+    same every time let the model copy its earlier reply to it, word for word, even about another
+    book. (It starts like NEXT_OPENER, so it's still shown as "(read the next passage)".)"""
+    bid = current_book_id()
+    idx = None if bid is None else current_passage(bid)
+    if idx is None:
+        return NEXT_OPENER
+    title = q("SELECT title FROM books WHERE id=?", (bid,))[0][0]
+    chapter = q("SELECT chapter FROM passages WHERE book_id=? AND idx=?", (bid, idx))
+    where = f"passage {idx + 1} of '{title}'" + (f", {chapter[0][0]}" if chapter else "")
+    return f"(I just read the passage above: {where}. Start the discussion about it, in {reply_language(bid)}.)"
 
 def history(number=None):
     """The full discussion of one passage of the current book, oldest first (for the /history command).
@@ -1884,7 +2036,6 @@ def add_words(text):
     """Save comma-separated words or phrases under the current passage, then have the model explain
     each one, reporting the notes as they come. The words are saved first, so none is lost if the
     model fails or the user stops it."""
-    global _chat_busy
     bid, idx, head, passage = passage_at()
     wanted = {}   # casefolded -> as typed (SQLite can't ignore case in Cyrillic)
     for part in text.split(","):
@@ -1893,29 +2044,67 @@ def add_words(text):
             wanted.setdefault(word.casefold(), word)
     if not wanted:
         raise ValueError("Usage: /addwords <word or phrase>, <word or phrase>, ...")
+    entries = []
+    for word in wanted.values():
+        if is_japanese(word):   # a single word is saved in its dictionary form, else as a phrase
+            import japanese
+            entries.append(japanese.typed_entry(word, passage))
+        else:
+            entries.append({"word": word, "form": None, "kind": None})
+    _save_entries(bid, idx, head, passage, entries)
+
+def save_entries(entries):
+    """Save Japanese entries chosen in the browser under the current passage, then explain them:
+    a phrase, or the words checked in the list. Each is {"word", "form", "kind"} (see words_data)."""
+    _save_entries(*passage_at(), entries)
+
+def is_japanese(text):
+    """Whether text has kana or kanji (then japanese.py handles its words)."""
+    return any("぀" <= c <= "ヿ" or "㐀" <= c <= "鿿" or "豈" <= c <= "﫿"
+               for c in text)
+
+def explain_entry(word, entry, passage, lang):
+    """Notes for a word or phrase: Japanese ones from the dictionaries, others from the model."""
+    if entry["kind"]:
+        import japanese
+        return japanese.explain(word, entry["form"], entry["kind"], passage, ask, EXACT)
+    return explain_word(word, passage, lang)
+
+def _save_entries(bid, idx, head, passage, entries):
+    global _chat_busy
     saved = {w["word"].casefold(): w for w in words_data(bid, idx)}
-    todo = []
-    for key, word in wanted.items():
+    todo, seen = [], set()
+    for entry in entries:
+        key, word = entry["word"].casefold(), entry["word"]
+        if key in seen:
+            continue
+        seen.add(key)
         have = saved.get(key)
         if have and have["notes"]:
             ui.word("exists", book_id=bid, passage=idx, id=have["id"], word=word)
             continue
-        wid = have["id"] if have else insert(
-            "INSERT INTO words(book_id, passage, word, added) VALUES (?,?,?,?)", (bid, idx, word, now()))
-        todo.append((wid, word))
+        if have:
+            wid = have["id"]
+        elif entry["kind"]:
+            wid = insert("INSERT INTO words(book_id, passage, word, added, form, kind) VALUES (?,?,?,?,?,?)",
+                         (bid, idx, word, now(), entry["form"], entry["kind"]))
+        else:
+            wid = insert("INSERT INTO words(book_id, passage, word, added) VALUES (?,?,?,?)",
+                         (bid, idx, word, now()))
+        todo.append((wid, word, have or entry))
     if not todo:
         return
-    ui.word("saving", book_id=bid, passage=idx, head=head, words=[{"id": i, "word": w} for i, w in todo])
+    ui.word("saving", book_id=bid, passage=idx, head=head, words=[{"id": i, "word": w} for i, w, _ in todo])
     lang, done = book_language(bid), 0
     touch()
     _chat_busy = True
     interrupt_study()   # never make the user wait behind background studying
     try:
-        for n, (wid, word) in enumerate(todo, 1):
+        for n, (wid, word, entry) in enumerate(todo, 1):
             about = {"book_id": bid, "passage": idx, "id": wid, "word": word}
             ui.word("explaining", **about)
             try:
-                notes = ui.run(explain_word, word, passage, lang,
+                notes = ui.run(explain_entry, word, entry, passage, lang,
                                what=f"Explaining {n}/{len(todo)}: {word[:30]}")
             except Stopped:
                 raise
@@ -1954,12 +2143,13 @@ def find_words(text):
     wanted = [w for w in wanted if w]
     if not wanted:
         raise ValueError("Usage: /findwords <word or phrase>, ...")
-    bid, idx, _, _ = passage_at()
+    bid, idx, _, passage = passage_at()
     rows = words_data(bid, idx)
     plain = lambda w: w.casefold().replace("ё", "е")
     missing, shown = [], set()
     for word in wanted:
-        hits = ([w for w in rows if plain(w["word"]) == plain(word)]
+        hits = (find_japanese(word, passage, rows) if is_japanese(word) else
+                [w for w in rows if plain(w["word"]) == plain(word)]
                 or [w for w in rows if word_forms(word) & word_forms(w["word"], w["notes"])])
         for w in hits:
             if w["id"] in shown:
@@ -1974,6 +2164,11 @@ def find_words(text):
             missing.append(word)
     if missing:
         add_words(", ".join(missing))
+
+def find_japanese(text, passage, rows):
+    """The saved entries a Japanese selection finds: as a phrase first, then by its words."""
+    import japanese
+    return japanese.find_saved(text, passage, rows)
 
 def delete_words(text):
     """Delete words saved under the current passage, by id (the numbers /words shows)."""
@@ -2596,7 +2791,7 @@ def next_passages(count=1, discuss=True):
             return CommandResult(typed=typed)
     if discuss:
         no_skip = [f for f in TOOLS if f is not read_next]   # so it can't move you ahead
-        ui.reply(chat, NEXT_OPENER, no_skip)
+        ui.reply(chat, next_opener(), no_skip)
     return CommandResult()
 
 PLAIN_COMMANDS = {

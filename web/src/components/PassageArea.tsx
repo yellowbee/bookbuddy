@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from 'react-resizable-panels'
 import { api, type Passage } from '../api'
 import type { BookBuddy } from '../useBookBuddy'
+import { PassageSearch } from './PassageSearch'
 import { PassageTabs, TABS_HEADER } from './PassageTabs'
 import { pickSelection, WordPopover, type Picked } from './WordPopover'
 import { Button, floating, menuItem } from './ui'
@@ -188,6 +189,7 @@ function Controls({ bb, total, locked }: { bb: BookBuddy; total: number; locked:
         Forward <span aria-hidden>→</span>
       </Button>
       <GoTo total={total} disabled={!connected} onGo={bb.view} />
+      <PassageSearch key={book.id} book={book.id} place={state!.passage} disabled={!connected} onView={bb.view} />
       <span className="flex-1" />
       <div className="flex">
         <Button kind="primary" className="rounded-r-none pr-2" disabled={cannotNext} onClick={() => bb.next(1, true)}>
@@ -310,10 +312,15 @@ function NoBook({ bb }: { bb: BookBuddy }) {
           ))}
         </div>
       ) : (
-        <p className="max-w-120 text-muted">
-          Put a .txt or .pdf file in the books folder, then tell {name}, e.g. “add Middlemarch by George Eliot, the file
-          is middlemarch.pdf”. A paper book needs only its title.
-        </p>
+        <>
+          <p className="max-w-120 text-muted">
+            Put a .txt or .pdf file in the books folder, then add it here, or tell {name}, e.g. “add Middlemarch by
+            George Eliot, the file is middlemarch.pdf”. A paper book needs only its title.
+          </p>
+          <Button kind="primary" disabled={!bb.connected} onClick={() => bb.openLibrary('add')}>
+            Add book
+          </Button>
+        </>
       )}
     </section>
   )

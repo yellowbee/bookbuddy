@@ -1,14 +1,16 @@
 """The server's API, on a temporary database and the fake Ollama."""
 import importlib
 import json
+import os
 import sys
 import time
+from pathlib import Path
 
 import ollama
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import make_db
+from conftest import AOZORA, make_db
 from fake_ollama import FakeOllama
 
 
@@ -105,6 +107,50 @@ def test_passage(srv):
         assert srv.http.get(bad).status_code == 404
 
 
+def search(s, text, bid=1):
+    r = s.http.get(f"/api/books/{bid}/search", params={"text": text})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_search(srv):
+    found = search(srv, "lit the lamp")   # in all 7 passages: the first 5, in book order
+    assert found["count"] == 7 and [r["passage"] for r in found["results"]] == [1, 2, 3, 4, 5]
+    first = found["results"][0]
+    assert (first["chapter"], first["before"], first["match"]) == ("Preface", "She ", "lit the lamp")
+    assert first["after"].startswith(" 0. Nobody looked up")   # paragraphs joined onto one line
+    assert [r["passage"] for r in search(srv, "lamp 5.")["results"]] == [6]
+    assert search(srv, "  lit   the lamp ")["count"] == 7   # spaces as in the passages
+    assert search(srv, "Lit the lamp")["count"] == 0         # exactly: same case
+    assert search(srv, "lamp 5. Nobody")["count"] == 0       # not across paragraphs
+    assert search(srv, "   ") == {"count": 0, "results": []}
+    assert search(srv, "поплёлся", bid=2)["count"] == 3
+    assert srv.http.get("/api/books/9/search", params={"text": "x"}).status_code == 404
+
+
+def test_search_shows_the_match_with_context(srv):
+    long = "word " * 60 + "the lighthouse keeper" + " more" * 60
+    srv.bb.q("UPDATE passages SET text=? WHERE book_id=1 AND idx=0", (long,))
+    r = search(srv, "lighthouse")["results"][0]
+    assert r["before"] == "…word word word word word word word the " and r["after"].endswith("more…")
+    srv.bb.q("UPDATE passages SET text=? WHERE book_id=1 AND idx=0", ("あ" * 30 + "灯台守" + "い" * 60,))
+    r = search(srv, "灯台守")["results"][0]
+    assert (r["before"], len(r["after"])) == ("…" + "あ" * 12, 41)
+
+
+def test_sections(srv):
+    rows = srv.http.get("/api/books/1/sections").json()
+    assert [(r["section"], r["start"], r["end"], r["state"]) for r in rows] == [
+        (1, 1, 1, "studied"), (2, 2, 3, "studied"), (3, 4, 5, "unstudied"), (4, 6, 6, "unstudied"),
+        (5, 7, 7, "back_matter")]
+    assert rows[1]["part"] == "Part I" and rows[1]["chapter"] == "Chapter 1"
+    assert rows[1]["label"] == "Lighting the lamp" and rows[1]["discussed"] == 5
+    assert rows[2]["label"] is None and "idx" not in rows[0]
+    assert [r["here"] for r in rows] == [False, True, False, False, False]   # passage 3 is in section 2
+    assert srv.http.get("/api/books/3/sections").json() == []                # a paper book
+    assert srv.http.get("/api/books/9/sections").status_code == 404
+
+
 def test_browsing_never_involves_the_model_or_changes_anything(srv):
     prompt = srv.bb.system_prompt()
     before, requests, activity = dump(srv), len(srv.fake.requests), srv.bb._last_activity
@@ -112,6 +158,8 @@ def test_browsing_never_involves_the_model_or_changes_anything(srv):
         for part in ("", "/words", "/notes", "/history"):
             assert srv.http.get(f"/api/books/1/passages/{n}{part}").status_code == 200
     srv.http.get("/api/state"), srv.http.get("/api/books"), srv.http.get("/api/history")
+    srv.http.get("/api/books/1/sections"), srv.http.get("/api/books/1/sections?all=true")
+    search(srv, "lamp")
     assert dump(srv) == before and len(srv.fake.requests) == requests
     assert srv.bb.system_prompt().replace(srv.bb.now(), "") == prompt.replace(srv.bb.now(), "")
     assert srv.bb._last_activity == activity and state(srv)["passage"] == 3
@@ -399,6 +447,159 @@ def test_a_word_that_cant_be_explained(srv):
     end = done(srv, "/words", text="oil")
     assert end["state"] == "done"
     assert "Couldn't explain oil" in [e for e in srv.events if e["type"] == "notice"][-1]["text"]
+
+
+# ---------- Japanese words (japanese_processing.md, section 6) ----------
+JA = "トマスは黙って灯台を見上げた。灯台守の娘は猫の手も借りたいほど忙しかった。"
+
+
+@pytest.fixture
+def ja(srv):
+    """The current passage (3) in Japanese, with a phrase and two words saved under it."""
+    srv.bb.q("UPDATE passages SET text=? WHERE book_id=1 AND idx=2", (JA,))
+    srv.bb.q("DELETE FROM words")
+    for word, form, kind in (("猫の手も借りたい", "猫の手も借りたい", "phrase"), ("灯台", "灯台", "word"),
+                             ("見上げる", "見上げ", "word")):
+        srv.bb.q("INSERT INTO words(book_id,passage,word,notes,form,kind) VALUES (1,2,?,'n',?,?)", (word, form, kind))
+    return srv
+
+
+def test_a_japanese_selection_finds_a_phrase_first_then_words(ja):
+    before, requests = dump(ja), len(ja.fake.requests)
+    assert find(ja, "猫の手も借りたい") == ["猫の手も借りたい"]   # as it is, not split
+    assert find(ja, "灯台を見上げた") == ["灯台", "見上げる"]      # by its words, any form
+    assert find(ja, "見上げて") == ["見上げる"]
+    assert find(ja, "猫の手") == []
+    assert dump(ja) == before and len(ja.fake.requests) == requests   # only reads; no model
+
+
+def test_the_words_of_a_japanese_selection(ja):
+    r = ja.http.get("/api/books/1/passages/3/words/split", params={"text": "灯台守の娘"})
+    rows = [(p["text"], p["word"], p["reading"], p["minor"], p["joined"]) for p in r.json()]
+    assert rows == [("灯台守", "灯台守", "とうだいもり", False, True), ("灯台", "灯台", "とうだい", False, False),
+                    ("守", "守", "もり", False, False), ("の", "の", "の", True, False),
+                    ("娘", "娘", "むすめ", False, False)]
+    r = ja.http.get("/api/books/1/passages/3/words/split", params={"text": "見上げた。"})
+    assert [(p["text"], p["word"], p["reading"], p["pos"]) for p in r.json()] == [
+        ("見上げ", "見上げる", "みあげる", "verb"), ("た", "た", "た", "auxiliary")]   # no punctuation
+    assert ja.http.get("/api/books/1/passages/3/words/split", params={"text": "lamp"}).status_code == 400
+
+
+def test_saving_checked_japanese_words(ja):
+    ja.bb.q("DELETE FROM words")
+    end = done(ja, "/words", kind="words", words=[{"word": "見上げる", "form": "見上げ"}, {"word": "灯台守", "form": "灯台守"}])
+    assert end["state"] == "done"
+    words = {w["word"]: w for w in ja.http.get("/api/books/1/passages/3/words").json()}
+    up = words["見上げる"]
+    assert (up["form"], up["kind"]) == ("見上げ", "word")
+    assert up["notes"].splitlines() == ["(みあげる, verb) to look up at; to raise one's eyes",
+                                       "In this passage: Fake context.",
+                                       "Other senses: 2. to look up to; to admire; to respect"]
+    assert words["灯台守"]["notes"].startswith("(とうだいもり, noun) lighthouse keeper")
+    prompts = [r[1]["messages"][-1]["content"] for r in ja.fake.requests if r[0] == "/api/chat"]
+    assert len(prompts) == 2 and not any("Conjugate" in p for p in prompts)   # no conjugation
+    assert 'appears as "見上げ", in this sentence: トマスは黙って灯台を見上げた。' in prompts[0]
+    assert "1. to look up at; to raise one's eyes" in prompts[0] and JA in prompts[0]
+
+
+def test_saving_a_japanese_phrase(ja):
+    ja.bb.q("DELETE FROM words")
+    done(ja, "/words", kind="phrase", text="猫の手も借りたい")
+    (w,) = ja.http.get("/api/books/1/passages/3/words").json()
+    assert (w["word"], w["form"], w["kind"]) == ("猫の手も借りたい", "猫の手も借りたい", "phrase")
+    assert w["notes"].splitlines()[0] == "(phrase) extremely busy; wanting even the help of a cat"   # no furigana
+    assert post(ja, "/words", kind="words", words=[]).status_code == 400
+
+
+def test_typed_japanese_words(ja):
+    ja.bb.q("DELETE FROM words")
+    ja.bb.add_words("見上げた, 猫の手も借りたい")   # (as typed /addwords does)
+    rows = [(w["word"], w["form"], w["kind"]) for w in ja.bb.words_data(1, 2)]
+    assert rows == [("見上げる", "見上げ", "word"), ("猫の手も借りたい", "猫の手も借りたい", "phrase")]
+
+
+def test_older_databases_get_the_japanese_columns(tmp_path):
+    import sqlite3
+    import subprocess
+    path = tmp_path / "old.db"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE words(id INTEGER PRIMARY KEY, book_id INTEGER, passage INTEGER, word TEXT, "
+               "notes TEXT, added TEXT)")
+    db.execute("INSERT INTO words(book_id,passage,word,notes) VALUES (1,0,'glow','n')")
+    db.commit()
+    db.close()
+    subprocess.run([sys.executable, "-c", "import book_buddy; book_buddy.db.close()"], check=True,
+                   cwd=str(Path(__file__).parent.parent), env={**os.environ, "BOOK_BUDDY_DB": str(path)})
+    db = sqlite3.connect(path)
+    assert db.execute("SELECT word, notes, form, kind FROM words").fetchall() == [("glow", "n", None, None)]
+
+
+# ---------- the Library: adding books ----------
+@pytest.fixture
+def library(srv, tmp_path, monkeypatch):
+    books = tmp_path / "books"
+    books.mkdir()
+    (books / "tomoshibi.txt").write_bytes(AOZORA.replace("\n", "\r\n").encode("cp932"))
+    (books / "sea.txt").write_text("Chapter 1\n\n" + "The sea was grey and the wind was cold. " * 80, "utf-8")
+    (books / "notes.doc").write_text("not a book", "utf-8")
+    monkeypatch.setattr(srv.bb, "BOOKS_DIR", books)
+    return srv
+
+
+def imported(s):
+    wait_for(lambda: s.http.get("/api/state").json()["importing"] is None, 30)
+    idle(s)
+    return [e["text"] for e in s.events if e["type"] == "notice"][-1]
+
+
+def test_the_book_files(library):
+    assert library.http.get("/api/books/files").json()["files"] == ["sea.txt", "tomoshibi.txt"]
+
+
+def test_importing_a_japanese_book(library):
+    r = library.http.post("/api/books", json={"title": "灯台守の娘", "file": "tomoshibi.txt"})
+    assert r.json() == {"importing": True}
+    assert imported(library).startswith("Added “灯台守の娘”:")
+    bb, st = library.bb, state(library)
+    assert st["book"]["title"] == "灯台守の娘" and not st["book"]["started"]   # current, not started yet
+    bid = st["book"]["id"]
+    assert bb.book_language(bid) == "Japanese"
+    rows = bb.q("SELECT chapter, text FROM passages WHERE book_id=? ORDER BY idx", (bid,))
+    assert [c for c, _ in rows][0] == "第一章" and "第二章" in [c for c, _ in rows]
+    text = "".join(t for _, t in rows)
+    assert "灯台の階段" in text and not any(m in text for m in ("《", "［＃", "底本", "-----", "作者不詳"))
+    assert all(len(t) < 1000 for _, t in rows) and len(rows) >= 3
+    steps = [e["importing"]["step"] for e in library.events if e["type"] == "import" and e["importing"]]
+    assert steps[0] == "reading" and "indexing" in steps and steps[-1] == "saving"
+
+
+def test_adding_a_paper_book_and_refusals(library):
+    done(library, "/books", title="Salt Roads", author="", file=None, start=False)
+    assert "Salt Roads" in [b["title"] for b in state(library)["books"]] and state(library)["book"]["id"] == 1
+    for body, code in (({"title": "salt roads"}, 409), ({"title": "X", "file": "missing.txt"}, 404),
+                       ({"title": "X", "file": "notes.doc"}, 404), ({"title": "X", "file": "../book_buddy.db"}, 404),
+                       ({"title": " "}, 400)):
+        assert library.http.post("/api/books", json=body).status_code == code, body
+
+
+def test_an_import_waits_for_a_reply_and_can_be_cancelled(library, monkeypatch):
+    library.fake.delay = 1.5
+    assert post(library, "/input", text="hi").status_code == 200
+    library.http.post("/api/books", json={"title": "Sea", "file": "sea.txt", "start": False})
+    assert imported(library).startswith("Added “Sea”")   # saved once the reply was done
+    assert state(library)["book"]["id"] == 1 and history(library, 3)[-1] == ("assistant", REPLY)
+
+    def slow(texts, kind, progress=None):
+        for i in range(100):
+            time.sleep(0.05)
+            progress(i, 100)
+    monkeypatch.setattr(library.bb, "embed", slow)
+    library.http.post("/api/books", json={"title": "Sea again", "file": "sea.txt"})
+    wait_for(lambda: (state(library)["importing"] or {}).get("step") == "indexing")
+    assert library.http.post("/api/books", json={"title": "Other", "file": "sea.txt"}).status_code == 409
+    assert library.http.post("/api/import/cancel").json() == {"stopped": True}
+    assert "Stopped importing" in imported(library)
+    assert "Sea again" not in [b["title"] for b in state(library)["books"]]
 
 
 # ---------- security, events ----------

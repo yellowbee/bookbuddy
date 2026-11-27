@@ -1,6 +1,15 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, ApiError, type AppState, type Job, type JobStarted, type Place, type ServerEvent } from './api'
+import {
+  api,
+  ApiError,
+  type AppState,
+  type Job,
+  type JobStarted,
+  type NewWord,
+  type Place,
+  type ServerEvent,
+} from './api'
 
 export interface Notice {
   key: number
@@ -24,6 +33,8 @@ export function useBookBuddy(onRestore: (text: string) => void) {
   const [run, setRun] = useState<number[]>([]) // passages that Next showed together
   const [notices, setNotices] = useState<Notice[]>([])
   const [replyReady, setReplyReady] = useState(false)
+  const [library, setLibrary] = useState<'list' | 'add' | null>(null) // the Library dialog, if open
+  const [sectionsOpen, openSections] = useState(false) // the Sections dialog
   const viewingRef = useRef(viewing)
   viewingRef.current = viewing
   const myJobs = useRef(new Set<number>())
@@ -53,7 +64,7 @@ export function useBookBuddy(onRestore: (text: string) => void) {
   // What's on the passage first, then the state: a finished reply is in the history before the live
   // copy of it (in state.job) goes away.
   const refresh = useCallback(async () => {
-    await Promise.all(['history', 'words', 'notes'].map((k) => qc.invalidateQueries({ queryKey: [k] })))
+    await Promise.all(['history', 'words', 'notes', 'sections'].map((k) => qc.invalidateQueries({ queryKey: [k] })))
     await qc.invalidateQueries({ queryKey: ['state'] })
   }, [qc])
 
@@ -95,6 +106,7 @@ export function useBookBuddy(onRestore: (text: string) => void) {
           setReplyReady(false)
           setNotices([])
           void qc.invalidateQueries({ queryKey: ['state'] })
+          void qc.invalidateQueries({ queryKey: ['sections'] })
           break
         case 'job_end':
           if (e.error) notify(e.error)
@@ -107,6 +119,7 @@ export function useBookBuddy(onRestore: (text: string) => void) {
           break
         case 'study':
           patch(() => ({ studying: e.studying }))
+          if (!e.studying) void qc.invalidateQueries({ queryKey: ['sections'] }) // a section may be done
           break
         case 'ollama':
           patch(() => ({ ollama: e.ok }))
@@ -116,6 +129,9 @@ export function useBookBuddy(onRestore: (text: string) => void) {
           break
         case 'changed':
           void refresh()
+          break
+        case 'import':
+          patch(() => ({ importing: e.importing }))
           break
       }
     }
@@ -161,17 +177,21 @@ export function useBookBuddy(onRestore: (text: string) => void) {
     replyReady: away && replyReady,
     notices,
     /** View a passage. Only reads: the user's place and what Page gets stay as they are. */
-    view: (passage: number) =>
-      book && show(passage === state?.passage ? null : { book: book.id, passage }),
+    view: (passage: number) => book && show(passage === state?.passage ? null : { book: book.id, passage }),
     returnToPlace: () => show(null),
     reconnect: () => setAttempt((n) => n + 1),
     dismiss: (key: number) => setNotices((all) => all.filter((n) => n.key !== key)),
     send: (text: string) => act(() => api.send(place, text)),
     next: (count: number, discuss: boolean) => act(() => api.next(place, count, discuss)),
-    /** Save a word or phrase under the current passage; the model then explains it. */
-    saveWord: (text: string) => act(() => api.saveWord(place, text)),
+    /** Save a word or phrase (or chosen Japanese words) under the current passage; then it's explained. */
+    saveWord: (word: NewWord) => act(() => api.saveWord(place, word)),
     setCurrent: (passage: number) => act(() => api.move(place, passage)),
     switchBook: (id: number) => act(() => api.switchBook(id)),
+    library,
+    openLibrary: setLibrary,
+    sectionsOpen,
+    openSections,
+    cancelImport: () => api.cancelImport().catch((e: Error) => notify(e.message)),
     stop: (job: number) => api.cancel(job).catch((e: Error) => notify(e.message)),
     checkOllama: () => api.checkOllama().catch((e: Error) => notify(e.message)),
   }

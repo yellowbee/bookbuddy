@@ -7,7 +7,8 @@ from fastapi.responses import StreamingResponse
 import book_buddy as bb
 from .events import bus
 from .jobs import Refused, here, publish_place, runner
-from .schemas import Activity, Input, Move, NewWord, Next, Place
+from .imports import importer
+from .schemas import Activity, Input, Move, NewBook, NewWord, Next, Place
 
 router = APIRouter(prefix="/api")
 # Typed commands that work in the browser so far; the rest come with Phase 3.
@@ -57,7 +58,8 @@ def state():
                 "next": following + 1 if following < book["passages"] else None}
     job = runner.current
     return {"books": books, "book": book, "passage": passage, "job": job.data() if job else None,
-            "studying": runner.studying(), "ollama": runner.ollama_ok, "name": bb.NAME}
+            "studying": runner.studying(), "ollama": runner.ollama_ok, "name": bb.NAME,
+            "importing": importer.data()}
 
 
 @router.get("/events")
@@ -70,6 +72,20 @@ def books():
     return bb.books_data()
 
 
+BOOK_FILES = (".txt", ".pdf")
+
+
+def book_files():
+    return sorted((p.name for p in bb.BOOKS_DIR.iterdir() if p.is_file() and p.suffix.lower() in BOOK_FILES),
+                  key=str.casefold) if bb.BOOKS_DIR.is_dir() else []
+
+
+@router.get("/books/files")
+def files():
+    """The book files in the books folder, to choose from when adding a book."""
+    return {"folder": str(bb.BOOKS_DIR), "files": book_files()}
+
+
 @router.get("/books/{bid}/passages/{n}")
 def passage(bid: int, n: int):
     check_passage(bid, n)
@@ -78,6 +94,29 @@ def passage(bid: int, n: int):
     return {"book_id": bid, "book": p["book"], "passage": n, "total": p["total"], "chapter": p["chapter"],
             "section": None if p["section"] is None else p["section"] + 1, "sections": sections,
             "text": p["text"]}
+
+
+@router.get("/books/{bid}/search")
+def search(bid: int, text: str = Query(max_length=200)):
+    """The first 5 passages of a book that contain text exactly, with how many contain it in all.
+    Only reads (no model)."""
+    check_book(bid)
+    return bb.search_passages(bid, text)
+
+
+@router.get("/books/{bid}/sections")
+def sections(bid: int, all: bool = False):
+    """A book's study sections and whether each is studied (1-based numbers, like the passages).
+    In spoiler-safe mode, labels past the user's place are hidden unless all is true. "here" marks
+    the section of the current passage. Only reads."""
+    check_book(bid)
+    cur = bb.current_passage(bid)
+    out = []
+    for s in bb.sections_data(bid, all):
+        idx, start, end = s.pop("idx"), s["start"], s["end"]
+        out.append({"section": idx + 1, **s, "start": start + 1, "end": end + 1,
+                    "here": cur is not None and start <= cur <= end})
+    return out
 
 
 @router.get("/books/{bid}/passages/{n}/words")
@@ -94,9 +133,22 @@ def find_word(bid: int, n: int, text: str = Query(max_length=200)):
     word, rows = one_word(text), bb.words_data(bid, n - 1)
     if not word:
         return []
+    if bb.is_japanese(word):   # as a phrase first, then by its words (japanese_processing.md, 6.1)
+        return bb.find_japanese(word, bb.passage_data(bid, n - 1)["text"], rows)
     plain = lambda w: w.casefold().replace("ё", "е")
     return ([w for w in rows if plain(w["word"]) == plain(word)]
             or [w for w in rows if bb.word_forms(word) & bb.word_forms(w["word"], w["notes"])])
+
+
+@router.get("/books/{bid}/passages/{n}/words/split")
+def split_words(bid: int, n: int, text: str = Query(max_length=200)):
+    """The words of a Japanese selection to choose from, with dictionary forms and readings. Only
+    reads (the dictionaries, not the model)."""
+    check_passage(bid, n)
+    if not bb.is_japanese(text):
+        refuse(400, "bad", "Only Japanese text is split into words.")
+    import japanese
+    return japanese.words_to_save(text.strip(), bb.passage_data(bid, n - 1)["text"])
 
 
 @router.get("/books/{bid}/passages/{n}/notes")
@@ -157,12 +209,21 @@ def next_passage(body: Next):
 
 @router.post("/words")
 def save_word(body: NewWord):
-    """Save a word or phrase under the current passage, then have the model explain it."""
+    """Save a word or phrase under the current passage, then have it explained. Japanese: a phrase as
+    it is, or the words checked in the list (japanese_processing.md, 6.2)."""
+    if body.book_id is None or body.passage is None:
+        refuse(400, "bad", "There's no passage to save it under.")
+    if body.kind == "words":
+        entries = [{"word": w.word.strip(), "form": w.form.strip(), "kind": "word"} for w in body.words]
+        if not entries or not all(e["word"] and e["form"] for e in entries):
+            refuse(400, "bad", "There's no word to save.")
+        return start("word", lambda job: bb.save_entries(entries), placed(body))
     word = one_word(body.text)
     if not word:
         refuse(400, "bad", "There's no word to save.")
-    if body.book_id is None or body.passage is None:
-        refuse(400, "bad", "There's no passage to save it under.")
+    if body.kind == "phrase":
+        entry = {"word": word, "form": word, "kind": "phrase"}
+        return start("word", lambda job: bb.save_entries([entry]), placed(body))
     return start("word", lambda job: bb.add_words(word), placed(body))
 
 
@@ -173,6 +234,39 @@ def move(body: Move):
         refuse(400, "bad", "There's no current book.")
     check_passage(body.book_id, body.to)
     return start("move", lambda job: bb.move_to(passage=body.to), placed(body))
+
+
+@router.post("/books")
+def add_book(body: NewBook):
+    """Add a book to the Library. With a file from the books folder, it's imported in the background
+    (see imports.py); without one, it's a paper book, added at once."""
+    title, author = " ".join(body.title.split()), " ".join(body.author.split())
+    if not title:
+        refuse(400, "bad", "The book needs a title.")
+    if bb.q("SELECT 1 FROM books WHERE lower(title)=lower(?) AND lower(coalesce(author,''))=lower(?)",
+            (title, author)):
+        refuse(409, "exists", f"“{title}” is already in the Library.")
+    if body.file is None:
+        return start("add", lambda job: add_paper_book(job, title, author, body.start))
+    if body.file not in book_files():   # (only a file in the books folder, by its name)
+        refuse(404, "gone", f"There's no {body.file} in the books folder.")
+    try:
+        importer.start(title, author, body.file, body.start)
+    except Refused as e:
+        refuse(409, e.code, str(e))
+    return {"importing": True}
+
+
+def add_paper_book(job, title, author, start_now):
+    bb.add_book(title, author, start_now=start_now)
+    if here() != (job.book_id, job.passage) or start_now:
+        job.moved()
+        publish_place()
+
+
+@router.post("/import/cancel")
+def cancel_import():
+    return {"stopped": importer.cancel()}
 
 
 @router.post("/books/{bid}/current")

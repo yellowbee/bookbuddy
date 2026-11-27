@@ -372,7 +372,8 @@ These names become the Tailwind color names. The theme button is at the right en
 
 - **Header** (56 px): book menu, Sections, Library and Tasks on the left; Page's status, Study book, Help and the theme button on the right.
 - **Passage area** (left, 55%): chapter heading; section and passage numbers with a green **Your place** label; then the text, in lines up to 640 px wide.
-- **Passage controls**, below the text: **Back**, **Forward** and **Go to…** on the left; the green **Next passage** button with its menu on the right.
+- **Passage controls**, below the text: **Back**, **Forward**, **Go to…** and the **Search this book** field on the left; the green **Next passage** button with its menu on the right.
+- **Search results** float above the search field, like a menu: how many passages contain the text exactly, then the first 5 in book order. Each row shows the passage number, its chapter, and one line of text with the match in green. Your place is in soft green. Choosing a row views that passage.
 - **Tabs**, below the controls: Words, Notes and History with their counts. Each word is one row: the word, its meaning, and Delete (or Retry if it couldn't be explained). **Add words** comes after the list.
 - **Conversation area** (right, 45%): a "Discussion · Passage 45" heading, the messages, and the message box at the bottom. Page's messages are plain text on the left under a green "Page" label; yours are in soft green boxes on the right.
 
@@ -411,6 +412,7 @@ These names become the Tailwind color names. The theme button is at the right en
 | [13 Server disconnected](https://www.figma.com/design/5oeZpLP34hnjQRspPgl9iA?node-id=3-1035) | The banner, with unavailable controls disabled |
 | [14 No books yet](https://www.figma.com/design/5oeZpLP34hnjQRspPgl9iA?node-id=3-1114) | The first-run screen |
 | [15 Dark theme](https://www.figma.com/design/5oeZpLP34hnjQRspPgl9iA?node-id=3-1138) | The main screen in dark colors |
+| [16 Searching the book](https://www.figma.com/design/5oeZpLP34hnjQRspPgl9iA?node-id=37-445) | The search results above the search field |
 
 #### Not drawn yet
 
