@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { App } from './App'
 import { cleanSelection } from './components/WordPopover'
 import { addToken } from './useBookBuddy'
 import { chapterTitle } from './components/PassageArea'
+import { noteDate } from './components/PassageTabs'
 
 // The server, as far as these tests need it. (The main flows run for real in e2e/.)
 const book = {
@@ -15,6 +16,7 @@ const book = {
 let state: Record<string, unknown>
 let history: object[]
 let words: object[] // saved on passage 3
+let notes: object[] // on passage 3
 let posts: { path: string; body: unknown }[]
 let source: FakeSource
 
@@ -38,6 +40,7 @@ beforeEach(() => {
   state = { books: [book], book, passage: 3, job: null, studying: false, ollama: true, name: 'Page' }
   history = []
   words = []
+  notes = []
   posts = []
   vi.stubGlobal('EventSource', FakeSource)
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
@@ -73,6 +76,7 @@ beforeEach(() => {
       ])
     }
     if (path === '/books/1/passages/3/words') return Response.json(words)
+    if (path === '/books/1/passages/3/notes') return Response.json(notes)
     if (/words|notes/.test(path)) return Response.json([])
     const n = Number(path.split('/').at(-1))
     return Response.json({ book_id: 1, book: 'The Lamp', passage: n, total: 7, chapter: 'One', section: 1, sections: 2, label: n === 4 ? 'The storm' : null, text: `Text ${n}` })
@@ -82,6 +86,9 @@ afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
 })
+
+/** Radix tabs switch on mousedown, which userEvent's click doesn't give them in jsdom. */
+const openTab = (name: RegExp) => fireEvent.mouseDown(screen.getByRole('tab', { name }), { button: 0 })
 
 const show = async () => {
   render(
@@ -268,6 +275,47 @@ test('a passage you are only viewing has no Delete', async () => {
   expect(await screen.findByText('lamp')).toBeTruthy()
   expect(screen.getByText('View only. Set this passage as current to add or delete.')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Delete lamp' })).toBeNull()
+})
+
+test('adding a note, then deleting it', async () => {
+  await show()
+  openTab(/Notes/)
+  const add = screen.getByRole('button', { name: 'Add note' })
+  expect(add.hasAttribute('disabled')).toBe(true) // nothing to add yet
+  const field = screen.getByRole('textbox', { name: 'New note' })
+  await typeIn(field, 'Her witness{Enter}is the lamp') // Enter: a new line
+  expect(posts).toEqual([])
+  notes = [{ id: 5, text: 'Her witness\nis the lamp', added: '2020-03-04 10:00' }]
+  await userEvent.keyboard('{Control>}{Enter}{/Control}')
+  await waitFor(() =>
+    expect(posts).toEqual([{ path: '/notes', body: { book_id: 1, passage: 3, text: 'Her witness\nis the lamp' } }]),
+  )
+  await waitFor(() => expect((field as HTMLTextAreaElement).value).toBe('')) // ready for the next
+  expect(await screen.findByText('Mar 4, 2020')).toBeTruthy()
+  expect(screen.getByRole('tab', { name: 'Notes 1' })).toBeTruthy()
+  await userEvent.click(screen.getByRole('button', { name: /^Delete note “Her witness/ }))
+  notes = []
+  await userEvent.click(screen.getByRole('button', { name: 'Yes' }))
+  expect(posts.at(-1)).toEqual({ path: 'DELETE /notes/5?book_id=1&passage=3', body: null })
+  expect(await screen.findByText('No notes on this passage yet.')).toBeTruthy()
+})
+
+test('notes on a passage you are only viewing cannot be changed', async () => {
+  notes = [{ id: 5, text: 'Her witness', added: null }]
+  state = { ...state, passage: 4 }
+  await show()
+  await userEvent.click(screen.getByRole('button', { name: 'Back' }))
+  openTab(/Notes/)
+  expect(await screen.findByText('Her witness')).toBeTruthy()
+  expect(screen.queryByRole('textbox', { name: 'New note' })).toBeNull()
+  expect(screen.queryByRole('button', { name: /Delete note/ })).toBeNull()
+})
+
+test('noteDate', () => {
+  const today = new Date('2026-11-27T12:00')
+  expect(noteDate('2026-11-02 09:15', today)).toBe('Nov 2')
+  expect(noteDate('2025-01-31 23:59', today)).toBe('Jan 31, 2025')
+  expect(noteDate('someday', today)).toBe('someday')
 })
 
 test('a paper book has no sections to show', async () => {

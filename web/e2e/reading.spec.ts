@@ -46,6 +46,25 @@ test('opens at your place, with its words, notes and discussion', async ({ page 
   await expect(messages(page)).toContainText('check-in')
 })
 
+test('adding a note, then deleting it (and only on your place)', async ({ page }) => {
+  await page.getByRole('tab', { name: 'Notes 1' }).click()
+  const field = page.getByRole('textbox', { name: 'New note' })
+  await field.fill('Her witness')
+  await field.press('Enter') // a new line, not Add
+  await field.pressSequentially('is the lamp')
+  await field.press('Control+Enter')
+  await expect(field).toHaveValue('')
+  await expect(page.getByRole('tab', { name: 'Notes 2' })).toBeVisible()
+  await expect(page.getByText('Her witness\nis the lamp')).toBeVisible()
+  await button(page, 'Back').click() // viewing passage 2: read only
+  await expect(field).toBeHidden()
+  await button(page, 'Return to 3').click()
+  await page.getByRole('button', { name: /^Delete note “Her witness/ }).click()
+  await button(page, 'Yes').click()
+  await expect(page.getByRole('tab', { name: 'Notes 1' })).toBeVisible()
+  await expect(page.getByText('Her witness')).toBeHidden()
+})
+
 test('a full session: talk, read on, talk', async ({ page, request }) => {
   await fake(request, { word_delay: 0.15 })
   await box(page).fill('What a lamp')

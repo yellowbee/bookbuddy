@@ -8,7 +8,7 @@ import book_buddy as bb
 from .events import bus
 from .jobs import Refused, here, publish_place, runner
 from .imports import importer
-from .schemas import Activity, Input, Move, NewBook, NewWord, Next, Place
+from .schemas import Activity, Input, Move, NewBook, NewNote, NewWord, Next, Place
 
 router = APIRouter(prefix="/api")
 # Typed commands that work in the browser so far; the rest come with Phase 3.
@@ -230,6 +230,33 @@ def save_word(body: NewWord):
         entry = {"word": word, "form": word, "kind": "phrase"}
         return start("word", lambda job: bb.save_entries([entry]), placed(body))
     return start("word", lambda job: bb.add_words(word), placed(body))
+
+
+@router.post("/notes")
+def add_note(body: NewNote):
+    """Save one of the user's own notes under the current passage. Right away, like deleting a word:
+    the model doesn't see notes."""
+    if body.book_id is None or body.passage is None:
+        refuse(400, "bad", "There's no passage to save it under.")
+    if (body.book_id, body.passage) != here():
+        refuse(409, "moved", "Your place has changed since. Nothing was saved; please try again.")
+    text = body.text.strip()
+    if not text:
+        refuse(400, "bad", "The note is empty.")
+    nid = bb.save_note(body.book_id, body.passage - 1, text)
+    bus.publish("changed")   # every tab reloads the list
+    return {"id": nid}
+
+
+@router.delete("/notes/{nid}")
+def delete_note(nid: int, book_id: int, passage: int):
+    """Delete one of the user's notes on the current passage."""
+    if (book_id, passage) != here():
+        refuse(409, "moved", "Your place has changed since. Nothing was deleted; please try again.")
+    if not bb.delete_note(book_id, passage - 1, nid):
+        refuse(404, "gone", "That note isn't on this passage any more.")
+    bus.publish("changed")
+    return {"deleted": nid}
 
 
 @router.delete("/words/{wid}")

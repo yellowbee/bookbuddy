@@ -487,6 +487,26 @@ def test_deleting_a_word(srv):
     assert len(srv.http.get("/api/books/1/passages/3/words").json()) == 1
 
 
+def test_notes(srv):
+    url = "/api/books/1/passages/3/notes"
+    before = srv.http.get(url).json()
+    srv.fake.delay = 1   # a reply in progress doesn't stop it: notes don't involve the model
+    post(srv, "/input", text="hello")
+    r = post(srv, "/notes", text="  Her witness\nis the lamp ")
+    nid = r.json()["id"]
+    assert {"type": "changed"} in srv.events
+    added = srv.http.get(url).json()[-1]
+    assert added["id"] == nid and added["text"] == "Her witness\nis the lamp" and len(added["added"]) == 16
+    assert post(srv, "/notes", text="  ").status_code == 400
+    r = srv.http.post("/api/notes", json={"book_id": 1, "passage": 4, "text": "x"})   # not your place
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "moved"
+    r = srv.http.delete(f"/api/notes/{nid}", params={"book_id": 1, "passage": 4})
+    assert r.status_code == 409
+    assert srv.http.delete(f"/api/notes/{nid}", params={"book_id": 1, "passage": 3}).json() == {"deleted": nid}
+    assert srv.http.get(url).json() == before
+    assert srv.http.delete(f"/api/notes/{nid}", params={"book_id": 1, "passage": 3}).status_code == 404
+
+
 def test_saving_a_word_needs_your_place_and_a_free_slot(srv):
     r = srv.http.post("/api/words", json={"book_id": 1, "passage": 4, "text": "oil"})
     assert r.status_code == 409 and r.json()["detail"]["code"] == "moved"

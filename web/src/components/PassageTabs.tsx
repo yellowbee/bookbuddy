@@ -1,15 +1,16 @@
 import { useQuery } from '@tanstack/react-query'
 import { Tabs } from 'radix-ui'
 import { useState, type ReactNode } from 'react'
-import { api, isExplaining } from '../api'
+import { api, isExplaining, type Note } from '../api'
 import type { BookBuddy } from '../useBookBuddy'
+import { Button } from './ui'
 
 /** The height of the tab row: all that shows when the tabs are hidden. */
 export const TABS_HEADER = 41
 
 /** Words, notes and history of the viewed passage, in the lower part of the passage area, which can be
- * resized or hidden. Words can be saved by selecting them in the text, and deleted here, on your
- * current passage. (Adding and deleting notes and messages come with Phase 3.) */
+ * resized or hidden. On your current passage, words (saved by selecting them in the text) and notes
+ * can be deleted here, and notes added. (Deleting messages comes with Phase 3.) */
 export function PassageTabs({
   bb,
   book,
@@ -86,11 +87,16 @@ export function PassageTabs({
           </List>
         </Tabs.Content>
         <Tabs.Content value="notes" tabIndex={-1}>
+          {bb.away ? (
+            !!notes.data?.length && (
+              <p className="py-2 text-small text-away">View only. Set this passage as current to add or delete.</p>
+            )
+          ) : (
+            <NewNote key={`${book}/${passage}`} disabled={!bb.connected} onAdd={bb.addNote} />
+          )}
           <List items={notes.data} empty="No notes on this passage yet.">
             {(n) => (
-              <p key={n.id} className="py-2 whitespace-pre-wrap">
-                {n.text}
-              </p>
+              <NoteRow key={n.id} note={n} onDelete={bb.away || !bb.connected ? undefined : () => bb.deleteNote(n.id)} />
             )}
           </List>
         </Tabs.Content>
@@ -153,6 +159,72 @@ function Word({
     <div className="flex items-start gap-3">
       <div className="min-w-0 flex-1">{entry}</div>
       {onDelete && <Delete what={word} onDelete={onDelete} />}
+    </div>
+  )
+}
+
+/** The field for a new note on the current passage. Add note, or Ctrl+Enter, saves it; Enter is a
+ * new line, since a note can have several. */
+function NewNote({ disabled, onAdd }: { disabled: boolean; onAdd: (text: string) => Promise<boolean> }) {
+  const [draft, setDraft] = useState('')
+  const [busy, setBusy] = useState(false)
+  const empty = !draft.trim()
+  const add = async () => {
+    if (empty || busy || disabled) return
+    setBusy(true)
+    if (await onAdd(draft)) setDraft('')
+    setBusy(false)
+  }
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        void add()
+      }}
+      className="mt-1.5 mb-1 flex items-end gap-3 rounded-lg border border-border bg-raised py-2 pr-2 pl-3.5 focus-within:border-accent"
+    >
+      <textarea
+        rows={2}
+        value={draft}
+        aria-label="New note"
+        placeholder="Write a note on this passage…"
+        disabled={disabled}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+            e.preventDefault()
+            void add()
+          }
+        }}
+        className="field-sizing-content max-h-40 min-h-11 flex-1 resize-none bg-transparent py-0.5 outline-none placeholder:text-muted"
+      />
+      <Button type="submit" kind="primary" disabled={empty || busy || disabled} title="Add note (Ctrl+Enter)">
+        Add note
+      </Button>
+    </form>
+  )
+}
+
+/** "2026-11-27 14:05" as "Nov 27" (with the year if it isn't this year); the full time on hover. */
+export function noteDate(added: string, today = new Date()): string {
+  const d = new Date(added.replace(' ', 'T'))
+  if (Number.isNaN(d.getTime())) return added
+  const year = d.getFullYear() === today.getFullYear() ? undefined : 'numeric'
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year })
+}
+
+const clip = (text: string) => (text.length > 30 ? `${text.slice(0, 30).trimEnd()}…` : text)
+
+function NoteRow({ note, onDelete }: { note: Note; onDelete?: () => Promise<boolean> }) {
+  return (
+    <div className="flex items-start gap-3">
+      <p className="min-w-0 flex-1 py-2 whitespace-pre-wrap">{note.text}</p>
+      {note.added && (
+        <span title={note.added} className="py-2 text-small whitespace-nowrap text-muted">
+          {noteDate(note.added)}
+        </span>
+      )}
+      {onDelete && <Delete what={`note “${clip(note.text)}”`} onDelete={onDelete} />}
     </div>
   )
 }

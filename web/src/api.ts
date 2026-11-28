@@ -129,6 +129,7 @@ export type NewWord = { text: string; kind?: 'phrase' } | { kind: 'words'; words
 export interface Note {
   id: number
   text: string
+  added: string | null // "YYYY-MM-DD HH:MM"
 }
 
 export interface Message {
@@ -224,6 +225,12 @@ export const api = {
   /** Delete a word saved under the current passage (right away; no job). */
   deleteWord: (place: Place, id: number) =>
     request<{ deleted: number }>(`/words/${id}?book_id=${place.book_id}&passage=${place.passage}`, {
+      method: 'DELETE',
+    }),
+  /** Add one of your own notes to the current passage (right away; no job). */
+  addNote: (place: Place, text: string) => post<{ id: number }>('/notes', { ...place, text }),
+  deleteNote: (place: Place, id: number) =>
+    request<{ deleted: number }>(`/notes/${id}?book_id=${place.book_id}&passage=${place.passage}`, {
       method: 'DELETE',
     }),
   move: (place: Place, to: number) => post<JobStarted>('/move', { ...place, to }),

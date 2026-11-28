@@ -171,6 +171,16 @@ export function useBookBuddy(onRestore: (text: string) => void) {
     [notify, refresh],
   )
 
+  /** Change something right away (no job), then reload the lists. Returns whether it worked. */
+  const now = (change: () => Promise<unknown>) =>
+    change()
+      .then(() => (void refresh(), true))
+      .catch((e: Error) => {
+        notify(e.message)
+        void refresh()
+        return false
+      })
+
   const book = state?.book ?? null
   const place: Place = { book_id: book?.id ?? null, passage: state?.passage ?? null }
   const away = !!viewing && viewing.book === book?.id && viewing.passage !== state?.passage
@@ -193,15 +203,10 @@ export function useBookBuddy(onRestore: (text: string) => void) {
     /** Save a word or phrase (or chosen Japanese words) under the current passage; then it's explained. */
     saveWord: (word: NewWord) => act(() => api.saveWord(place, word)),
     /** Delete a word saved under the current passage. Returns whether it was deleted. */
-    deleteWord: (id: number) =>
-      api
-        .deleteWord(place, id)
-        .then(() => (void refresh(), true))
-        .catch((e: Error) => {
-          notify(e.message)
-          void refresh()
-          return false
-        }),
+    deleteWord: (id: number) => now(() => api.deleteWord(place, id)),
+    /** Add one of your own notes to the current passage. Returns whether it was saved. */
+    addNote: (text: string) => now(() => api.addNote(place, text)),
+    deleteNote: (id: number) => now(() => api.deleteNote(place, id)),
     setCurrent: (passage: number) => act(() => api.move(place, passage)),
     switchBook: (id: number) => act(() => api.switchBook(id)),
     library,

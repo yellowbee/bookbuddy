@@ -1293,9 +1293,9 @@ def words_data(bid, idx):
         (bid, idx))]
 
 def notes_data(bid, idx):
-    """The user's own notes on a passage."""
-    return [{"id": i, "text": t} for i, t in q(
-        "SELECT id, text FROM passage_notes WHERE book_id=? AND passage=? ORDER BY id", (bid, idx))]
+    """The user's own notes on a passage, oldest first. added: "YYYY-MM-DD HH:MM" (None if unknown)."""
+    return [{"id": i, "text": t, "added": a} for i, t, a in q(
+        "SELECT id, text, added FROM passage_notes WHERE book_id=? AND passage=? ORDER BY id", (bid, idx))]
 
 def history_data(bid, idx):
     """The discussion of a passage, oldest first. idx is None for a book without a file; bid is also

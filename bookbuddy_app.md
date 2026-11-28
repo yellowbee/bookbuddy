@@ -374,7 +374,7 @@ These names become the Tailwind color names. The theme button is at the right en
 - **Passage area** (left, 55%): chapter heading; section and passage numbers with a green **Your place** label; then the text, in lines up to 640 px wide.
 - **Passage controls**, below the text: **Back**, **Forward**, **Go to…** and the **Search this book** field on the left; the green **Next passage** button with its menu on the right.
 - **Search results** float above the search field, like a menu: how many passages contain the text exactly, then the first 5 in book order. Each row shows the passage number, its chapter, and one line of text with the match in green. Your place is in soft green. Choosing a row views that passage.
-- **Tabs**, below the controls: Words, Notes and History with their counts. Each word is one row: the word, its meaning, and Delete (or Retry if it couldn't be explained). **Add words** comes after the list.
+- **Tabs**, below the controls: Words, Notes and History with their counts. Each word is one row: the word, its meaning, and Delete (or Retry if it couldn't be explained). **Add words** comes after the list. The Notes tab starts with a field for a new note and **Add note** (or Ctrl+Enter; Enter starts a new line). Below it, each note is one row: its text as typed, the day it was added, and Delete. On a passage you're only viewing, the field and Delete are left out.
 - **Conversation area** (right, 45%): a "Discussion · Passage 45" heading, the messages, and the message box at the bottom. Page's messages are plain text on the left under a green "Page" label; yours are in soft green boxes on the right.
 
 #### Viewing another passage
@@ -413,10 +413,11 @@ These names become the Tailwind color names. The theme button is at the right en
 | [14 No books yet](https://www.figma.com/design/5oeZpLP34hnjQRspPgl9iA?node-id=3-1114) | The first-run screen |
 | [15 Dark theme](https://www.figma.com/design/5oeZpLP34hnjQRspPgl9iA?node-id=3-1138) | The main screen in dark colors |
 | [16 Searching the book](https://www.figma.com/design/5oeZpLP34hnjQRspPgl9iA?node-id=37-445) | The search results above the search field |
+| [17 Notes tab: adding and deleting](https://www.figma.com/design/5oeZpLP34hnjQRspPgl9iA?node-id=41-486) | The new-note field, and your notes with Delete |
 
 #### Not drawn yet
 
-Background studying, importing, end of book, a book without a file, check-in toasts, the Tasks and Help dialogs, the Add book form, the Notes tab, the "Explaining…" word state, Go to…, the book menu, and the remove-book and "Did you mean the command?" dialogs. They follow the same style.
+Background studying, importing, end of book, a book without a file, check-in toasts, the Tasks and Help dialogs, the Add book form, the "Explaining…" word state, Go to…, the book menu, and the remove-book and "Did you mean the command?" dialogs. They follow the same style.
 
 ## Backend design
 
@@ -596,7 +597,7 @@ How Phase 2 settled some details:
 - **A book you haven't started:** its first passage shows as your place, and the button says **Start reading**. It shows that first passage again with a discussion, so nothing is skipped.
 - **`/jump` and Page moving you** now show the passage, in the terminal too, because Next continues after it.
 - **If the model fails before any word appears**, your message comes back to the message box, as with Stop.
-- **Not active yet:** Library, Tasks and Help in the header. Words, notes and history are shown; words can be saved (by selecting them in the text) and deleted, but notes and messages can't be changed yet. Of the typed commands, `/next`, `/jump`, `/switch`, `/books`, `/sections` and `/tasks` work. Check-ins, importing from the UI and idle studying at startup come with Phase 4.
+- **Not active yet:** Library, Tasks and Help in the header. Words, notes and history are shown; words can be saved (by selecting them in the text) and deleted, and notes added and deleted, but messages can't be deleted yet. Of the typed commands, `/next`, `/jump`, `/switch`, `/books`, `/sections` and `/tasks` work. Check-ins, importing from the UI and idle studying at startup come with Phase 4.
 
 ### Phase 3: All commands
 

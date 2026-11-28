@@ -15,6 +15,11 @@ class Input(Place):
     text: str = Field(max_length=20_000)
 
 
+class NewNote(Place):
+    """One of the user's own notes, for the current passage."""
+    text: str = Field(max_length=20_000)
+
+
 class Next(Place):
     count: int = Field(1, ge=1, le=10)
     discuss: bool = True
