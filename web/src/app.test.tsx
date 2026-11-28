@@ -10,10 +10,11 @@ import { chapterTitle } from './components/PassageArea'
 // The server, as far as these tests need it. (The main flows run for real in e2e/.)
 const book = {
   id: 1, title: 'The Lamp', author: '', status: 'reading', progress: '', passages: 7, sections: 2, studied: 2,
-  current: true, started: true, next: 4 as number | null,
+  current: true, started: true, next: 4 as number | null, fully_studied: false,
 }
 let state: Record<string, unknown>
 let history: object[]
+let words: object[] // saved on passage 3
 let posts: { path: string; body: unknown }[]
 let source: FakeSource
 
@@ -36,6 +37,7 @@ beforeEach(() => {
   localStorage.clear()
   state = { books: [book], book, passage: 3, job: null, studying: false, ollama: true, name: 'Page' }
   history = []
+  words = []
   posts = []
   vi.stubGlobal('EventSource', FakeSource)
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
@@ -70,6 +72,7 @@ beforeEach(() => {
         row(5, 7, 7, '', 'Index', 'back_matter', null),
       ])
     }
+    if (path === '/books/1/passages/3/words') return Response.json(words)
     if (/words|notes/.test(path)) return Response.json([])
     const n = Number(path.split('/').at(-1))
     return Response.json({ book_id: 1, book: 'The Lamp', passage: n, total: 7, chapter: 'One', section: 1, sections: 2, label: n === 4 ? 'The storm' : null, text: `Text ${n}` })
@@ -242,12 +245,46 @@ test('while studying, the header and the Sections list say which section', async
   expect(await screen.findByText('Page: idle')).toBeTruthy()
 })
 
+test('deleting a saved word asks first', async () => {
+  words = [{ id: 7, word: 'lamp', notes: 'a light' }, { id: 8, word: 'wick', notes: 'a cord' }]
+  await show()
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete lamp' }))
+  await userEvent.click(screen.getByRole('button', { name: 'No' })) // changed your mind
+  expect(posts).toEqual([])
+  await userEvent.click(screen.getByRole('button', { name: 'Delete lamp' }))
+  expect(screen.getByRole('group', { name: 'Delete lamp?' }).textContent).toBe('Delete?YesNo')
+  words = words.slice(1)
+  await userEvent.click(screen.getByRole('button', { name: 'Yes' }))
+  expect(posts).toEqual([{ path: 'DELETE /words/7?book_id=1&passage=3', body: null }])
+  await waitFor(() => expect(screen.queryByText('lamp')).toBeNull())
+  expect(screen.getByText('wick')).toBeTruthy()
+})
+
+test('a passage you are only viewing has no Delete', async () => {
+  words = [{ id: 7, word: 'lamp', notes: 'a light' }]
+  state = { ...state, passage: 4 } // your place is 4
+  await show()
+  await userEvent.click(screen.getByRole('button', { name: 'Back' })) // view 3, which has the word
+  expect(await screen.findByText('lamp')).toBeTruthy()
+  expect(screen.getByText('View only. Set this passage as current to add or delete.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Delete lamp' })).toBeNull()
+})
+
 test('a paper book has no sections to show', async () => {
   const paper = { ...book, passages: 0, sections: 0, studied: 0 }
   state = { ...state, books: [paper], book: paper, passage: null }
   await show()
   expect(screen.getByRole('button', { name: 'Sections' }).hasAttribute('disabled')).toBe(true)
   expect(screen.getByRole('button', { name: 'Study book' }).hasAttribute('disabled')).toBe(true)
+})
+
+test('a fully studied book cannot be studied again', async () => {
+  const done = { ...book, studied: book.sections, fully_studied: true }
+  state = { ...state, books: [done], book: done }
+  await show()
+  const button = screen.getByRole('button', { name: 'Study book' })
+  expect(button.hasAttribute('disabled')).toBe(true)
+  expect(button.getAttribute('title')).toBe('This book is fully studied')
 })
 
 test('a typed command does not ask about going back', async () => {

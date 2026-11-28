@@ -55,7 +55,10 @@ def state():
     if book:
         following = bb.next_passage(bid)
         book = {**book, "started": following > 0,
-                "next": following + 1 if following < book["passages"] else None}
+                "next": following + 1 if following < book["passages"] else None,
+                # every section studied and the reader's guide written: Study book has nothing to do
+                "fully_studied": book["sections"] > 0 and book["studied"] == book["sections"]
+                and bb.q("SELECT overview FROM books WHERE id=?", (bid,))[0][0] is not None}
     job = runner.current
     return {"books": books, "book": book, "passage": passage, "job": job.data() if job else None,
             "studying": runner.studying(), "study_about": runner.told_about, "session": bb._session_book,
@@ -227,6 +230,18 @@ def save_word(body: NewWord):
         entry = {"word": word, "form": word, "kind": "phrase"}
         return start("word", lambda job: bb.save_entries([entry]), placed(body))
     return start("word", lambda job: bb.add_words(word), placed(body))
+
+
+@router.delete("/words/{wid}")
+def delete_word(wid: int, book_id: int, passage: int):
+    """Delete a word saved under the current passage (book_id and passage: the place the browser
+    shows, as for saving). Right away: it doesn't involve the model, so it doesn't wait for Page."""
+    if (book_id, passage) != here():
+        refuse(409, "moved", "Your place has changed since. Nothing was deleted; please try again.")
+    if not bb.delete_word(book_id, passage - 1, wid):
+        refuse(404, "gone", "That word isn't saved on this passage any more.")
+    bus.publish("changed")   # every tab reloads the list
+    return {"deleted": wid}
 
 
 @router.post("/move")

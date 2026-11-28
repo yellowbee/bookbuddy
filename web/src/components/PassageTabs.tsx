@@ -8,8 +8,8 @@ import type { BookBuddy } from '../useBookBuddy'
 export const TABS_HEADER = 41
 
 /** Words, notes and history of the viewed passage, in the lower part of the passage area, which can be
- * resized or hidden. (Adding and deleting come with Phase 3; words can already be saved by selecting
- * them in the text.) */
+ * resized or hidden. Words can be saved by selecting them in the text, and deleted here, on your
+ * current passage. (Adding and deleting notes and messages come with Phase 3.) */
 export function PassageTabs({
   bb,
   book,
@@ -69,6 +69,9 @@ export function PassageTabs({
       </div>
       <div className={open ? 'min-h-0 flex-1 overflow-y-auto py-1.5' : 'hidden'}>
         <Tabs.Content value="words" tabIndex={-1}>
+          {bb.away && !!words.data?.length && (
+            <p className="py-2 text-small text-away">View only. Set this passage as current to add or delete.</p>
+          )}
           <List items={words.data} empty="No words saved on this passage yet.">
             {(w) => (
               <Word
@@ -77,6 +80,7 @@ export function PassageTabs({
                 notes={w.notes}
                 explaining={!bb.away && isExplaining(job, w.word)}
                 onStop={() => job && void bb.stop(job.id)}
+                onDelete={bb.away || !bb.connected ? undefined : () => bb.deleteWord(w.id)}
               />
             )}
           </List>
@@ -117,11 +121,13 @@ function Word({
   notes,
   explaining,
   onStop,
+  onDelete,
 }: {
   word: string
   notes: string | null
   explaining: boolean
   onStop: () => void
+  onDelete?: () => Promise<boolean> // none when viewing another passage
 }) {
   const [meaning, ...more] = (notes ?? (explaining ? 'Explaining…' : 'Not explained yet')).split('\n')
   const line = (
@@ -135,11 +141,64 @@ function Word({
       )}
     </>
   )
-  if (!more.length) return <p className="py-2">{line}</p>
-  return (
+  const entry = !more.length ? (
+    <p className="py-2">{line}</p>
+  ) : (
     <details className="py-2">
       <summary className="cursor-pointer">{line}</summary>
       <p className="mt-1 pl-4 text-small whitespace-pre-wrap text-muted">{more.join('\n')}</p>
     </details>
+  )
+  return (
+    <div className="flex items-start gap-3">
+      <div className="min-w-0 flex-1">{entry}</div>
+      {onDelete && <Delete what={word} onDelete={onDelete} />}
+    </div>
+  )
+}
+
+/** Delete, which asks first ("Delete? Yes / No"): a stray click is easy. */
+function Delete({ what, onDelete }: { what: string; onDelete: () => Promise<boolean> }) {
+  const [asking, setAsking] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const small = 'text-small font-medium hover:underline disabled:opacity-50'
+  if (!asking)
+    return (
+      <button
+        type="button"
+        aria-label={`Delete ${what}`}
+        onClick={() => setAsking(true)}
+        className={`py-2 text-muted hover:text-danger ${small}`}
+      >
+        Delete
+      </button>
+    )
+  return (
+    <span
+      role="group"
+      aria-label={`Delete ${what}?`}
+      onKeyDown={(e) => e.key === 'Escape' && setAsking(false)}
+      className="flex shrink-0 items-center gap-2 py-2 text-small"
+    >
+      <span className="text-danger">Delete?</span>
+      <button
+        type="button"
+        autoFocus
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true)
+          if (!(await onDelete())) {
+            setBusy(false)
+            setAsking(false)
+          }
+        }}
+        className={`text-danger ${small}`}
+      >
+        Yes
+      </button>
+      <button type="button" disabled={busy} onClick={() => setAsking(false)} className={`text-muted ${small}`}>
+        No
+      </button>
+    </span>
   )
 }

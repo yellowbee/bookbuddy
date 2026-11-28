@@ -319,11 +319,13 @@ def test_set_current_studies_the_section_first(srv):
 
 
 def test_study_book_studies_it_all_then_stops(srv):
+    assert state(srv)["book"]["fully_studied"] is False
     r = srv.http.post("/api/study")
     assert r.json() == {"session": 1} and state(srv)["session"] == 1
     wait_for(lambda: state(srv)["session"] is None, 20)   # done with the book: the session ends
     assert [s["state"] for s in srv.bb.sections_data(1)] == ["studied"] * 4 + ["back_matter"]
     assert srv.bb.q("SELECT overview FROM books WHERE id=1")[0][0]   # and its reader's guide
+    assert state(srv)["book"]["fully_studied"] is True   # so Study book is disabled
     wait_for(lambda: {"type": "session", "book_id": None} in srv.events)
     assert any(e["type"] == "notice" and e["text"].startswith("Study session done: “") for e in srv.events)
     r = srv.http.post("/api/study")   # nothing left
@@ -468,6 +470,21 @@ def test_saving_a_selected_word(srv):
     jobs = [e["job"] for e in srv.events if e["type"] == "job"]
     assert any(j["what"] == "Explaining 1/1: oil can" for j in jobs)
     assert any(e["type"] == "changed" for e in srv.events)
+
+
+def test_deleting_a_word(srv):
+    words = srv.http.get("/api/books/1/passages/3/words").json()
+    wid = words[0]["id"]
+    srv.fake.delay = 1   # a reply in progress doesn't stop it: deleting doesn't involve the model
+    post(srv, "/input", text="hello")
+    r = srv.http.delete(f"/api/words/{wid}", params={"book_id": 1, "passage": 3})
+    assert r.json() == {"deleted": wid} and {"type": "changed"} in srv.events
+    assert [w["id"] for w in srv.http.get("/api/books/1/passages/3/words").json()] == [w["id"] for w in words[1:]]
+    assert srv.http.delete(f"/api/words/{wid}", params={"book_id": 1, "passage": 3}).status_code == 404
+    other = words[1]["id"]
+    r = srv.http.delete(f"/api/words/{other}", params={"book_id": 1, "passage": 4})   # not your place
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "moved"
+    assert len(srv.http.get("/api/books/1/passages/3/words").json()) == 1
 
 
 def test_saving_a_word_needs_your_place_and_a_free_slot(srv):

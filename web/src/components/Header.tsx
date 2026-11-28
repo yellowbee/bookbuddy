@@ -139,11 +139,13 @@ export function Header({ bb }: { bb: BookBuddy }) {
         </Button>
       ) : (
         <Button
-          disabled={!connected || !state?.book?.passages || state.ollama === false}
+          disabled={!connected || !state?.book?.passages || state.book.fully_studied || state.ollama === false}
           title={
             state?.book && !state.book.passages
               ? 'This book has no file, so there’s nothing to study'
-              : `Study the whole book now, section after section, until it’s done. Typing a message stops it.`
+              : state?.book?.fully_studied
+                ? 'This book is fully studied'
+                : `Study the whole book now, section after section, until it’s done. Typing a message stops it.`
           }
           onClick={() => bb.study(true)}
         >

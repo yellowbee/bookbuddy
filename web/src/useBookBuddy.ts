@@ -126,6 +126,7 @@ export function useBookBuddy(onRestore: (text: string) => void) {
           break
         case 'session':
           patch(() => ({ session: e.book_id }))
+          if (e.book_id === null) void qc.invalidateQueries({ queryKey: ['state'] }) // it may be fully studied now
           break
         case 'ollama':
           patch(() => ({ ollama: e.ok }))
@@ -191,6 +192,16 @@ export function useBookBuddy(onRestore: (text: string) => void) {
     next: (count: number, discuss: boolean) => act(() => api.next(place, count, discuss)),
     /** Save a word or phrase (or chosen Japanese words) under the current passage; then it's explained. */
     saveWord: (word: NewWord) => act(() => api.saveWord(place, word)),
+    /** Delete a word saved under the current passage. Returns whether it was deleted. */
+    deleteWord: (id: number) =>
+      api
+        .deleteWord(place, id)
+        .then(() => (void refresh(), true))
+        .catch((e: Error) => {
+          notify(e.message)
+          void refresh()
+          return false
+        }),
     setCurrent: (passage: number) => act(() => api.move(place, passage)),
     switchBook: (id: number) => act(() => api.switchBook(id)),
     library,

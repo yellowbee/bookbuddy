@@ -15,6 +15,7 @@ export interface Book {
 export interface CurrentBook extends Book {
   started: boolean
   next: number | null // the passage Next would show; null at the end (or without a file)
+  fully_studied: boolean // every section studied and the reader's guide written
 }
 
 export interface Job {
@@ -220,6 +221,11 @@ export const api = {
   send: (place: Place, text: string) => post<JobStarted>('/input', { ...place, text }),
   next: (place: Place, count: number, discuss: boolean) => post<JobStarted>('/next', { ...place, count, discuss }),
   saveWord: (place: Place, word: NewWord) => post<JobStarted>('/words', { ...place, ...word }),
+  /** Delete a word saved under the current passage (right away; no job). */
+  deleteWord: (place: Place, id: number) =>
+    request<{ deleted: number }>(`/words/${id}?book_id=${place.book_id}&passage=${place.passage}`, {
+      method: 'DELETE',
+    }),
   move: (place: Place, to: number) => post<JobStarted>('/move', { ...place, to }),
   switchBook: (book: number) => post<JobStarted>(`/books/${book}/current`),
   bookFiles: () => get<{ folder: string; files: string[] }>('/books/files'),
