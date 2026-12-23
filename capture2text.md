@@ -47,15 +47,17 @@ C:\Users\Trader\programs\Capture2Text\ocr_folder.cmd "D:\books\Japanese\fuzokujo
 | `-Language English` | `Japanese` | OCR language. Run `Capture2Text_CLI.exe --show-languages` to list the choices. |
 | `-Horizontal` | vertical text | Use for left-to-right text. Without it, the script expects vertical (top-to-bottom) text. |
 | `-ScaleFactor 1.5` | `2.0` | How much each image is enlarged before reading (0.71 to 5.0). 2.0 worked best on full-page Kindle screenshots. |
-| `-NoHeaders` | headers on | Leaves out the `===== file name =====` line before each image's text. |
-| `-NoCleanup` | cleanup on | Keeps Capture2Text's raw output, with none of the fixes below. |
+| `-NoCleanup` | cleanup on | Keeps Capture2Text's raw output, with none of the fixes below and no check for unreadable lines. An image that can't be read at all still gets an error message. |
 
 ### Output file
 
 - **Format:** one UTF-8 text file.
 - **Order:** images are read in natural file-name order, the same order File Explorer uses when sorting by name, so `page2` comes before `page10`.
-- **Layout:** each image's text comes after a `===== file name =====` line and keeps the page's original line breaks.
-- **Failures:** if an image can't be read, its text is `[OCR failed for this image]`, and the script lists the failed images at the end.
+- **Content:** only the text read from the images. The script adds no file names, titles or separators. The one exception is an error message where something couldn't be read (see below).
+- **Layout:** each image's text keeps the page's original line breaks. One line break separates one image's text from the next, so pages don't run together on one line. No blank line is added.
+- **An image that can't be read:** its place in the file holds one line, `[OCR error: page3.png could not be read]`.
+- **Part of an image that can't be read:** Capture2Text doesn't say when it fails on part of a page. It writes junk symbols instead, such as `. I"-' I.. _"|`. The script treats a line as unreadable when fewer than half of its characters are letters or digits, and replaces it with `[OCR error: part of page4.png could not be read]`. Several unreadable lines in a row get one message. A line of book punctuation alone, such as `……` or `「……」`, counts as text. `-NoCleanup` turns this check off, so junk lines stay as Capture2Text wrote them.
+- **Summary in the window:** at the end, the window lists the images that couldn't be read at all and the images that had unreadable parts.
 - **Supported images:** png, jpg, jpeg, bmp, gif, tif, tiff and webp.
 
 ## How OCR errors are fixed
@@ -147,6 +149,7 @@ Examples: `ブラツク` → `ブラック`, `ネツト` → `ネット`, `リ�
 - **`キヨスク` becomes `キョスク`.** The `ヨ` rule can't tell this word apart.
 - **`テイ` is often left unfixed.** It is only changed in the combinations listed above, so some words that should have `ティ` keep `テイ`.
 - **Some `口` stay as kanji.** A `口` that starts a katakana word right after a kanji isn't changed.
+- **The unreadable-line check is a guess.** A junk line made mostly of letters gets through, and a real line made mostly of symbols, such as `***` or `- - -`, is replaced with an error message.
 - **The rules were tuned on one book (風俗嬢).** Other books may show new patterns.
 - **Some mistakes aren't covered at all:**
   - small `ゃ ゅ ょ` in hiragana, such as `ちやん` → `ちゃん`
@@ -159,4 +162,4 @@ Examples: `ブラツク` → `ブラック`, `ネツト` → `ネット`, `リ�
 - **Encoding:** keep `ocr_folder.ps1` saved as UTF-8 with BOM. Windows PowerShell 5.1 misreads Japanese characters in a script without the BOM, and the rules would silently stop working.
 - **Variable names:** in double-quoted PowerShell strings, write `${kana}` rather than `$kana` when Japanese text comes right after it. PowerShell allows Japanese characters in variable names, so `$kana二` would be read as one variable.
 - **Japanese paths:** Capture2Text can't open image paths that contain Japanese characters. The script copies each image to a temporary folder with a plain name before reading it.
-- **Failures:** Capture2Text exits with code 0 even when OCR fails, and writes `<Error>` as its output. The script treats empty output or `<Error>` as a failure.
+- **Failures:** Capture2Text exits with code 0 even when OCR fails, and writes `<Error>` as its output. The script treats empty output or `<Error>` as a failure. Unreadable lines are swapped for a placeholder before the kana fixes run, and the placeholder becomes the error message afterwards, so the fixes can't change a Japanese file name inside the message.

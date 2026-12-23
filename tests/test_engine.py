@@ -476,3 +476,14 @@ def test_an_aozora_pdf_keeps_its_headings(bb):
     parts = bb.split_book(text)
     assert list(dict.fromkeys(c for c, _ in parts)) == ["第一章 › １", "第一章 › ２", "あとがき"]
     assert "１、１と回した後" in "".join(t for _, t in parts) and "記号" not in parts[0][1]
+
+
+def test_a_chapter_title_right_after_its_number(bb):
+    """"第一章性風俗の現在", with no space, is a heading, shown as "第一章 性風俗の現在". A line that
+    starts by mentioning a chapter ("第一章での試算では…") isn't."""
+    body = "　性風俗店に勤務している風俗嬢は売春婦なのか。" * 8
+    raw = "\n".join(["第一章性風俗の現在", body, "第一章での試算では、店舗数を推計した", body,
+                     "第二章ビジネスとしてのデリヘル経営", body])
+    parts = bb.split_book(raw)
+    assert list(dict.fromkeys(c for c, _ in parts)) == ["第一章 性風俗の現在", "第二章 ビジネスとしてのデリヘル経営"]
+    assert "第一章での試算では" in "".join(t for _, t in parts)

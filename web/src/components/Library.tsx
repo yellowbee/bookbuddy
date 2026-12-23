@@ -5,8 +5,6 @@ import { api, ApiError, type Book } from '../api'
 import type { BookBuddy } from '../useBookBuddy'
 import { Button } from './ui'
 
-const LATER = 'Not available in the browser yet'
-
 /** The Library (Figma 07): the books, to switch between, and Add book. */
 export function Library({ bb }: { bb: BookBuddy }) {
   const open = bb.library !== null
@@ -18,7 +16,7 @@ export function Library({ bb }: { bb: BookBuddy }) {
           aria-describedby={undefined}
           className="fixed top-1/2 left-1/2 z-50 max-h-[calc(100vh-64px)] w-180 max-w-[calc(100vw-32px)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-2xl border border-border bg-raised p-6 shadow-xl"
         >
-          {bb.library === 'add' ? <AddBook bb={bb} /> : <Books bb={bb} />}
+          {bb.library === 'add' ? <AddBook bb={bb} /> : bb.library === 'remove' ? <RemoveBook bb={bb} /> : <Books bb={bb} />}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -58,7 +56,7 @@ function Books({ bb }: { bb: BookBuddy }) {
       )}
       {busy && <p className="mt-3 text-small text-muted">You can switch books once {state?.name} is done.</p>}
       <div className="mt-4 flex items-center gap-2 border-t border-border pt-4">
-        <Button disabled title={LATER}>
+        <Button disabled={!books.length || !connected} onClick={() => bb.openLibrary('remove')}>
           Remove book…
         </Button>
         <span className="flex-1" />
@@ -77,6 +75,89 @@ function Books({ bb }: { bb: BookBuddy }) {
 function describe(b: Book) {
   if (!b.passages) return ['paper book', b.progress].filter(Boolean).join(' · ')
   return b.sections ? `${b.status} · ${b.studied}/${b.sections} studied` : b.status
+}
+
+/** Remove a book: choose it, see everything that will be deleted with it, then confirm. */
+function RemoveBook({ bb }: { bb: BookBuddy }) {
+  const books = bb.state?.books ?? []
+  const [chosen, setChosen] = useState<number | null>(() => (books.find((b) => b.current) ?? books[0])?.id ?? null)
+  const bid = books.some((b) => b.id === chosen) ? chosen : null // (gone meanwhile, e.g. from another tab)
+  const removal = useQuery({
+    queryKey: ['removal', bid],
+    queryFn: () => api.removal(bid!),
+    enabled: bid !== null,
+    staleTime: 0,
+  })
+  const [sending, setSending] = useState(false)
+  const job = bb.state?.job
+  const counts = Object.entries(removal.data?.counts ?? {}).filter(([, n]) => n > 0)
+
+  const remove = async () => {
+    if (bid === null) return
+    setSending(true)
+    const started = await bb.removeBook(bid)
+    setSending(false)
+    if (started) bb.openLibrary('list')
+  }
+
+  return (
+    <>
+      <Dialog.Title className="font-book text-dialog font-semibold">Remove book</Dialog.Title>
+      <label className="mt-4 block">
+        <span className="text-small text-muted">Book</span>
+        <select
+          value={bid ?? ''}
+          onChange={(e) => setChosen(Number(e.target.value))}
+          className="mt-1.5 h-9 w-full rounded-lg border border-border bg-paper px-3"
+        >
+          {books.map((b) => (
+            <option key={b.id} value={b.id}>
+              #{b.id} {b.title}
+            </option>
+          ))}
+        </select>
+      </label>
+      {removal.data && removal.data.book_id === bid && (
+        <div className="mt-4">
+          <p>
+            This permanently deletes &ldquo;{removal.data.title}&rdquo; and everything about it
+            {counts.length ? ':' : '.'}
+          </p>
+          {counts.length > 0 && (
+            <ul aria-label="What will be deleted" className="mt-2 list-disc pl-6 text-muted">
+              {counts.map(([what, n]) => (
+                <li key={what}>
+                  {n} {what}
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="mt-2 text-small text-muted">
+            Its reader&rsquo;s guide and discussion memory go too. The book file stays in the books folder, so you
+            can import it again.
+          </p>
+        </div>
+      )}
+      {removal.error && (
+        <p role="alert" className="mt-3 text-small text-danger">
+          {removal.error.message}
+        </p>
+      )}
+      {job && <p className="mt-3 text-small text-muted">You can remove it once {bb.state?.name} is done.</p>}
+      <div className="mt-5 flex items-center justify-end gap-2 border-t border-border pt-4">
+        <Button kind="ghost" onClick={() => bb.openLibrary('list')}>
+          Back
+        </Button>
+        <Button
+          kind="danger"
+          disabled={bid === null || !removal.data || sending || !!job || !bb.connected}
+          onClick={() => void remove()}
+        >
+          Remove book
+        </Button>
+      </div>
+    </>
+  )
 }
 
 /** Add a book: from a file in the books folder (imported in the background), or a paper book. */

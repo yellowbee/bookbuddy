@@ -1,12 +1,49 @@
+# --- Local data (databases, backups, locks, imported books) ---
 *.db
 *.db-*
 *.db.*
+*.sqlite
+*.sqlite3
 book_buddy.lock
 books/
+
+# --- Python ---
 .venv/
+venv/
 __pycache__/
+*.py[cod]
+*.egg-info/
+build/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# --- Web (Node / Vite / Playwright) ---
 node_modules/
 web/dist/
 web/test-results/
 web/playwright-report/
+web/blob-report/
+*.tsbuildinfo
+npm-debug.log*
+
+# --- Secrets / environment ---
+.env
+.env.*
+!.env.example
+
+# --- Logs ---
+*.log
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Claude Code local settings ---
+.claude/settings.local.json

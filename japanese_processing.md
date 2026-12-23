@@ -518,7 +518,7 @@ The Library opens from the header and follows the Figma design, screen [07 Libra
   - **Title**, filled in from the file name until you type one, and an optional **Author**.
   - **Start reading it now**, checked to start with.
 - **The first-run screen**, shown when there are no books, has an Add book button too.
-- **Remove book…** is shown but disabled. Removing deletes a book's discussion and words, so it needs its own confirmation step, still to come.
+- **Remove book…** opens a step where you choose a book (the current one to start with) and see what removing it deletes: its passages, study sections, chat messages, saved words, notes, tasks and journal entries. **Remove book** then deletes them, as `/remove` does. The book file stays in the books folder, so it can be imported again. Removing waits until Page isn't busy, and removing the current book leaves no current book.
 
 #### 7.6.2 Importing in the background
 

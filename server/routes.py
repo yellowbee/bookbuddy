@@ -324,6 +324,37 @@ def switch(bid: int):
     return start("switch", run)
 
 
+@router.get("/books/{bid}/removal")
+def removal(bid: int):
+    """What removing a book would delete, to ask before doing it. Only reads."""
+    check_book(bid)
+    title = bb.q("SELECT title FROM books WHERE id=?", (bid,))[0][0]
+    return {"book_id": bid, "title": title, "counts": bb.book_counts(bid)}
+
+
+@router.delete("/books/{bid}")
+def remove(bid: int, confirmed: bool = False):
+    """Remove a book and everything about it (as /remove does). The book file stays in the books
+    folder. confirmed must be true: the user has seen what will be deleted (see removal)."""
+    check_book(bid)
+    if not confirmed:
+        refuse(400, "bad", "Removing a book needs confirming.")
+    title = bb.q("SELECT title FROM books WHERE id=?", (bid,))[0][0]
+
+    def run(job):
+        if bb._session_book == bid:   # a study session on it ends
+            bb.stop_session()
+            bus.publish("session", book_id=None)
+        if (bb.study_about or {}).get("book_id") == bid:
+            bb.interrupt_study()   # (it finds the book gone and moves on)
+        bb.remove_book(f"#{bid}", confirmed=True)
+        job.moved()
+        publish_place()
+        bus.publish("notice", text=f"Removed “{title}” and everything about it. The book file, "
+                                   "if it had one, is still in the books folder.", kind="status")
+    return start("remove", run)
+
+
 @router.post("/jobs/{number}/cancel")
 def cancel(number: int):
     return {"stopped": runner.cancel(number)}

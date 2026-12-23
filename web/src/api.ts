@@ -20,7 +20,7 @@ export interface CurrentBook extends Book {
 
 export interface Job {
   id: number
-  kind: 'input' | 'command' | 'next' | 'move' | 'switch' | 'word' | 'add' | 'import'
+  kind: 'input' | 'command' | 'next' | 'move' | 'switch' | 'word' | 'add' | 'import' | 'remove'
   phase: 'working' | 'studying' | 'replying'
   what: string // what is being studied or explained
   book_id: number | null
@@ -66,6 +66,13 @@ export interface NewBook {
   author: string
   file: string | null // in the books folder; null for a paper book
   start: boolean // make it the current book
+}
+
+/** What removing a book would delete. counts: {"passages": 120, "chat messages": 14, …}. */
+export interface Removal {
+  book_id: number
+  title: string
+  counts: Record<string, number>
 }
 
 export interface Passage {
@@ -238,6 +245,9 @@ export const api = {
   bookFiles: () => get<{ folder: string; files: string[] }>('/books/files'),
   /** A paper book is added at once (a job); a file is imported in the background. */
   addBook: (book: NewBook) => post<JobStarted | { importing: true }>('/books', book),
+  /** What removing a book would delete: {what: how many}. */
+  removal: (book: number) => get<Removal>(`/books/${book}/removal`),
+  removeBook: (book: number) => request<JobStarted>(`/books/${book}?confirmed=true`, { method: 'DELETE' }),
   cancelImport: () => post<{ stopped: boolean }>('/import/cancel'),
   cancel: (job: number) => post<{ stopped: boolean }>(`/jobs/${job}/cancel`),
   activity: (draft: boolean) => post<object>('/activity', { draft }),

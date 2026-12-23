@@ -412,6 +412,27 @@ def test_switch_book(srv):
     assert srv.http.post("/api/books/99/current").status_code == 404
 
 
+def test_remove_book(srv):
+    """The Library shows what removing a book deletes, and removes it only when confirmed."""
+    r = srv.http.get("/api/books/1/removal").json()
+    assert r["title"] == "The Lamp" and r["counts"]["passages"] == 7 and r["counts"]["saved words"] == 2
+    assert srv.http.delete("/api/books/1").status_code == 400   # not confirmed
+    assert srv.http.get("/api/books/1/removal").status_code == 200
+    assert srv.http.delete("/api/books/1?confirmed=true").status_code == 200
+    idle(srv)
+    st = state(srv)
+    assert [b["id"] for b in st["books"]] == [2, 3] and st["book"] is None and st["passage"] is None
+    assert not srv.bb.q("SELECT 1 FROM passages WHERE book_id=1 UNION ALL SELECT 1 FROM messages "
+                        "WHERE book_id=1 UNION ALL SELECT 1 FROM words WHERE book_id=1")
+    assert [e for e in srv.events if e["type"] == "place"][-1]["book_id"] is None
+    assert any(e["type"] == "notice" and "Removed “The Lamp”" in e["text"] for e in srv.events)
+    assert srv.http.delete("/api/books/1?confirmed=true").status_code == 404
+    done(srv, "/books/2/current")   # a book that isn't current: the current one stays
+    assert srv.http.delete("/api/books/3?confirmed=true").status_code == 200
+    idle(srv)
+    assert state(srv)["book"]["id"] == 2
+
+
 def test_page_switches_books(srv):
     done(srv, "/input", text='TOOL start_book {"book": "#2"}')
     assert [e for e in srv.events if e["type"] == "place"][-1]["book_id"] == 2

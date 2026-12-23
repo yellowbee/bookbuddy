@@ -57,6 +57,8 @@ beforeEach(() => {
       return Response.json({ job: 1 })
     }
     if (path === '/state') return Response.json(state)
+    if (path === '/books/1/removal')
+      return Response.json({ book_id: 1, title: 'The Lamp', counts: { passages: 7, 'saved words': 2, 'reading tasks': 0 } })
     if (path.endsWith('/history')) return Response.json(history)
     if (path.includes('/search?')) {
       const text = new URL(path, 'http://x').searchParams.get('text')!
@@ -369,4 +371,16 @@ test('Ollama not running', async () => {
   expect(posts.at(-1)?.path).toBe('/ollama/check')
   act(() => source.emit({ type: 'ollama', ok: true }))
   await waitFor(() => expect(screen.queryByRole('alert')).toBe(null))
+})
+
+test('removing a book shows what it deletes, and asks before removing', async () => {
+  await show()
+  await userEvent.click(screen.getByRole('button', { name: 'Library' }))
+  await userEvent.click(await screen.findByRole('button', { name: 'Remove book…' }))
+  const list = await screen.findByRole('list', { name: 'What will be deleted' })
+  expect(within(list).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['7 passages', '2 saved words'])
+  expect(posts).toEqual([])
+  await userEvent.click(screen.getByRole('button', { name: 'Remove book' }))
+  expect(posts.map((p) => p.path)).toEqual(['DELETE /books/1?confirmed=true'])
+  expect(await screen.findByRole('heading', { name: 'Library' })).toBeTruthy()
 })

@@ -478,7 +478,12 @@ BACK_MATTER_RE = re.compile(
 # holds the numbered scenes after it (第一章 › １). A bare number is a heading only on its own or
 # before a space or a dot: "１、１と回した後…" starts a sentence.
 JA_NUMBER = "0-9０-９一二三四五六七八九十百千〇零壱弐参"
-JA_CHAPTER_RE = re.compile(rf"^((第[{JA_NUMBER}]+[章部編巻話回節幕]|序章|終章|序|プロローグ|エピローグ|まえがき|"
+# 第一章 may have its title right after it, with no space ("第一章性風俗の現在"), but not a particle:
+# "第一章での試算では…" is a sentence that mentions a chapter.
+JA_PARTICLES = "でのはをにがもとへやより、，。・"
+JA_TITLED_RE = re.compile(rf"^(第[{JA_NUMBER}]+[章部編巻話回節幕])(?=[^\s　.．、])")
+JA_CHAPTER_RE = re.compile(rf"^(第[{JA_NUMBER}]+[章部編巻話回節幕](?![{JA_PARTICLES}])|"
+                           rf"(序章|終章|序|プロローグ|エピローグ|まえがき|"
                            rf"はじめに|あとがき|おわりに|解説|目次)([\s　.．、]|$)|[{JA_NUMBER}]{{1,4}}([\s　.．]|$))")
 JA_PART_RE = re.compile(rf"^第[{JA_NUMBER}]+([部編巻章])")
 JA_PART_RANK = {"巻": 0, "編": 1, "部": 2, "章": 3}
@@ -717,6 +722,7 @@ def split_book(raw):
             para = JA_SPACED_RE.sub(lambda m: m.group().replace(" ", ""), para)   # "第 一 章" -> "第一章"
         if japanese and len(para) < 40 and "。" not in para and JA_CHAPTER_RE.match(para):
             flush()
+            para = JA_TITLED_RE.sub(r"\1 ", para)   # "第一章性風俗の現在" -> "第一章 性風俗の現在"
             m = JA_PART_RE.match(para)
             if m:   # 第一部, 第一章: replaces parts at its level and below
                 rank = JA_PART_RANK[m.group(1)]

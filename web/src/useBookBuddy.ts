@@ -33,7 +33,7 @@ export function useBookBuddy(onRestore: (text: string) => void) {
   const [run, setRun] = useState<number[]>([]) // passages that Next showed together
   const [notices, setNotices] = useState<Notice[]>([])
   const [replyReady, setReplyReady] = useState(false)
-  const [library, setLibrary] = useState<'list' | 'add' | null>(null) // the Library dialog, if open
+  const [library, setLibrary] = useState<'list' | 'add' | 'remove' | null>(null) // the Library dialog, if open
   const [sectionsOpen, openSections] = useState(false) // the Sections dialog
   const viewingRef = useRef(viewing)
   viewingRef.current = viewing
@@ -209,6 +209,8 @@ export function useBookBuddy(onRestore: (text: string) => void) {
     deleteNote: (id: number) => now(() => api.deleteNote(place, id)),
     setCurrent: (passage: number) => act(() => api.move(place, passage)),
     switchBook: (id: number) => act(() => api.switchBook(id)),
+    /** Remove a book and everything about it (the user has confirmed). Returns whether it started. */
+    removeBook: (id: number) => act(() => api.removeBook(id)),
     library,
     openLibrary: setLibrary,
     sectionsOpen,
